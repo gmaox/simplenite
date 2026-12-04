@@ -11563,6 +11563,28 @@ class GameSelector(QWidget):
             except Exception:
                 pass
 
+    def _force_grid_relayout(self):
+        """重新启用网格布局并按当前尺寸重新摆放所有游戏按钮。
+
+        飞入动画会临时禁用 grid_layout 并直接 setGeometry；若动画被打断或
+        布局在动画期间未就绪，按钮可能全部停在 (0,0)，表现为“封面缩在角落”。
+        该方法把布局重新接管回来，是幂等的，可在动画前后/兜底定时器里安全调用。
+        """
+        try:
+            if hasattr(self, 'grid_layout'):
+                self.grid_layout.setEnabled(True)
+                self.grid_layout.invalidate()
+                self.grid_layout.activate()
+        except Exception:
+            pass
+        # 按钮归位后同步修正游戏名文字（additional_game_name_label）的位置。
+        # 该标签是在 update_highlight() 里按按钮当时的全局坐标计算的，
+        # 若按钮随后被动画/重排移动，标签会停留在旧位置，表现为文字离封面色较远。
+        try:
+            self.update_additional_game_name_label_position()
+        except Exception:
+            pass
+
     def _start_fly_in_animations(self, ensure_layout_ready=True):
         """控制按钮 + 游戏按钮上移飞入 + 从小到大 + 淡入 + 错峰波浪动画。
 
@@ -11630,8 +11652,12 @@ class GameSelector(QWidget):
                             break
                         xs.add(g.x())
                     if not ready or len(xs) <= 1:
-                        QTimer.singleShot(40, lambda: self._start_fly_in_animations(ensure_layout_ready=True))
-                        return
+                        # 最多重试约 1.6 秒，避免布局长期未就绪时无限自旋
+                        self._fly_in_retry = getattr(self, '_fly_in_retry', 0) + 1
+                        if self._fly_in_retry < 40:
+                            QTimer.singleShot(40, lambda: self._start_fly_in_animations(ensure_layout_ready=True))
+                            return
+                        self._fly_in_retry = 0
             except Exception:
                 pass
 
@@ -11641,6 +11667,10 @@ class GameSelector(QWidget):
         if _now_ts - getattr(self, '_fly_in_start_ts', 0) < 1500:
             return
         self._fly_in_start_ts = _now_ts
+        # 每次启动递增代数：上一轮延迟启动的动画回调（singleShot）会检查代数，
+        # 过期后不再启动，避免它们用旧的几何终点覆盖新一轮布局（表现为封面缩在角落）
+        self._fly_in_generation = getattr(self, '_fly_in_generation', 0) + 1
+        _fly_gen = self._fly_in_generation
 
         self.update_highlight()
 
@@ -11650,6 +11680,12 @@ class GameSelector(QWidget):
                 a.stop()
             except Exception:
                 pass
+
+        # 旧动画可能是被中途打断的，按钮还停在此前缩小/下移的几何位置上；
+        # 且上一次动画会把 grid_layout 置为 disabled。这里先重新启用并让布局
+        # 重新摆放一次，再捕获 target 几何，否则会把“缩小/重叠后的坐标”
+        # （例如全部变成 (0,0)）当成动画终点，导致封面永久缩在角落。
+        self._force_grid_relayout()
 
         # 控制按钮：上移飞入 + 淡入
         try:
@@ -11693,10 +11729,22 @@ class GameSelector(QWidget):
                     continue
                 targets.append((btn, g))
 
+            # 布局异常时按钮会全部叠在原点 (0,0)。这种几何不能作为动画终点，
+            # 否则封面会永久缩在角落；等下一轮事件循环布局就绪后重试。
+            if len(targets) > 1 and all(g.x() <= 0 for _b, g in targets):
+                self._fly_in_retry = getattr(self, '_fly_in_retry', 0) + 1
+                if self._fly_in_retry < 40:
+                    QTimer.singleShot(40, lambda: self._start_fly_in_animations(ensure_layout_ready=True))
+                    return
+            self._fly_in_retry = 0
+
             total = len(targets)
             remaining = [total]
 
             def _restore_all():
+                # 新一轮飞入已开始：本轮兜底回调作废，避免用旧几何覆盖新布局
+                if _fly_gen != getattr(self, '_fly_in_generation', 0):
+                    return
                 try:
                     for b, g in targets:
                         b.setFixedSize(g.width(), g.height())
@@ -11714,10 +11762,15 @@ class GameSelector(QWidget):
                         except Exception:
                             pass
                     self.grid_layout.setEnabled(True)
+                    # 动画期间窗口尺寸/缩放可能变化，动画终点会过期；
+                    # 重新激活布局把按钮摆回正确网格位置，避免缩在角落。
+                    self._force_grid_relayout()
                 except Exception:
                     pass
 
             def _on_one_finished(b, ow, oh):
+                if _fly_gen != getattr(self, '_fly_in_generation', 0):
+                    return
                 try:
                     b.setFixedSize(ow, oh)
                 except Exception:
@@ -11726,6 +11779,9 @@ class GameSelector(QWidget):
                 if remaining[0] <= 0:
                     try:
                         self.grid_layout.setEnabled(True)
+                        # 与 _restore_all 同理：动画终点可能因窗口尺寸变化而过期，
+                        # 动画全部结束后用布局重新校正一次位置。
+                        self._force_grid_relayout()
                     except Exception:
                         pass
 
@@ -11754,7 +11810,13 @@ class GameSelector(QWidget):
                 fade.setEasingCurve(QEasingCurve.InOutCubic)
                 anim.finished.connect(lambda b=btn, w=ow, h=oh: _on_one_finished(b, w, h))
                 delay = min(i * 35, 280)
-                QTimer.singleShot(delay, lambda a=anim, f=fade: (a.start(), f.start()))
+                # 过期代数的延迟启动直接跳过，防止上一轮被 stop() 的动画被重新拉起
+                def _start_delayed(a=anim, f=fade, gen=_fly_gen):
+                    if gen != getattr(self, '_fly_in_generation', 0):
+                        return
+                    a.start()
+                    f.start()
+                QTimer.singleShot(delay, _start_delayed)
                 self._game_fly_in_anims.append(anim)
                 self._game_fly_in_anims.append(fade)
 
@@ -17397,6 +17459,9 @@ class GameControllerThread(QThread):
         self.hat_delay = 0.05
         self.last_hat_value = (0, 0)
         self._ui_visible = True  # UI 是否可见；不可见时降低轮询频率
+        # START 键按下沿检测：按住时轮询会每帧触发，若详情页加载慢，
+        # 队列里堆积的重复 START 会把刚打开的游戏详情窗口直接关掉。
+        self._start_pressed_state = {}
 
     def set_ui_visible(self, visible):
         """供主窗口在 show/hide 时切换轮询频率"""
@@ -17595,8 +17660,13 @@ class GameControllerThread(QThread):
                         self.gamepad_signal.emit('GUIDE')
                     if buttons[mapping.back]:  # Back
                         self.gamepad_signal.emit('BACK')
-                    if buttons[mapping.start]:  # Start
-                        self.gamepad_signal.emit('START')
+                    if buttons[mapping.start]:  # Start（仅按下沿触发一次，避免重复打开/关闭详情页）
+                        _skey = cid if cid is not None else 'default'
+                        if not self._start_pressed_state.get(_skey, False):
+                            self._start_pressed_state[_skey] = True
+                            self.gamepad_signal.emit('START')
+                    else:
+                        self._start_pressed_state[cid if cid is not None else 'default'] = False
                     if buttons[mapping.left_bumper]:  # LB
                         self.gamepad_signal.emit('LB')
                     if buttons[mapping.right_bumper]:  # RB
