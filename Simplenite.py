@@ -1,3 +1,8 @@
+import os
+# 强制 QtMultimedia 使用 Windows Media Foundation 后端，而不是默认的 DirectShow。
+# DirectShow 后端已废弃，无法解码 H.264 .mp4，会报 DirectShowPlayerService 0x80040266，
+# 导致视频播放黑屏、缩略图提取超时；WMF 可正常解码。
+os.environ.setdefault("QT_MULTIMEDIA_PREFERRED_PLUGINS", "windowsmediafoundation")
 import glob
 import shutil
 import sys
@@ -20,12 +25,23 @@ from PyQt5 import QtGui
 from PIL import Image, ImageFilter
 import win32gui,win32process,psutil,win32api,win32ui,win32security,math
 from PyQt5.QtWidgets import QApplication, QListWidgetItem, QMainWindow, QMessageBox, QScroller, QSystemTrayIcon, QMenu , QVBoxLayout, QDialog, QGridLayout, QWidget, QPushButton, QLabel, QDesktopWidget, QHBoxLayout, QFileDialog, QSlider, QLineEdit, QProgressBar, QScrollArea, QFrame, QTabWidget, QStackedWidget, QTextEdit, QListWidget, QCheckBox, QSpinBox, QComboBox, QWidgetAction
-from PyQt5.QtGui import QPainter, QPen, QBrush, QFont, QPixmap, QIcon, QColor, QLinearGradient, QKeySequence
+from PyQt5.QtGui import QPainter, QPen, QBrush, QFont, QPixmap, QIcon, QColor, QLinearGradient, QKeySequence, QImage
 from PyQt5.QtCore import QDateTime, QSize, Qt, QThread, pyqtSignal, pyqtSlot, QTimer, QPoint, QProcess, QPropertyAnimation, QRect, QObject, QEasingCurve, QParallelAnimationGroup, QTranslator
 import subprocess, time, os,win32con, ctypes, re, win32com.client, ctypes, time, pyautogui
+
+# 视频缩略图/播放支持（Xbox Game Bar 录屏 .mp4）
+try:
+    from PyQt5.QtMultimedia import QMediaPlayer, QMediaContent, QVideoProbe
+    from PyQt5.QtMultimediaWidgets import QVideoWidget
+    from PyQt5.QtCore import QUrl as _QtQUrl
+    VIDEO_SUPPORT = True
+except Exception as _e:
+    VIDEO_SUPPORT = False
+    print(f"QtMultimedia 不可用，视频功能禁用: {_e}")
+VIDEO_EXTS = (".mp4", ".mkv", ".mov", ".avi", ".webm")
 from ctypes import wintypes
 
-APP_VERSION = "0.97.6"
+APP_VERSION = "0.98.0"
 
 #& C:/Users/86150/AppData/Local/Programs/Python/Python38/python.exe -m PyInstaller --add-data "fav.ico;." --add-data '1.png;.' --add-data 'pssuspend64.exe;.' -w Simplenite.py -i '.\fav.ico' --uac-admin --noconfirm
 # 定义 Windows API 函数
@@ -910,6 +926,449 @@ def run_as_user(path):
         else:
             print(f"CreateProcessAsUser 错误 (错误码{error_code}): {e}")
 
+
+# ========== Xbox Game Bar 辅助函数 ==========
+# 模拟 Win+Alt+R（录制）和 Win+Alt+PrtScrn（截图）快捷键，
+# 并提供查找系统保存的 Xbox 截图目录的能力。
+#
+# 关键点：Xbox Game Bar 生成的截图文件名里的游戏名往往和 Simplenite
+# apps.json 里的正式名称不一致（比如写进程名 YuanShen 而不是"原神"），
+# 触发 Xbox 操作时我们立即根据前台进程用 Simplenite 自己的 valid_apps
+# 映射解析一次游戏名，并在几秒后把新生成的文件复制到
+#   ./screenshot/{Simplenite游戏名}/
+# 这样截图浏览器就完全用 Simplenite 的名字筛选了。
+
+import threading as _threading
+
+
+def _send_key_combo(*vk_codes):
+    """使用 keybd_event 依次按下并抬起一组虚拟键码（vk_codes）。"""
+    KEYEVENTF_KEYUP = 0x0002
+    user32 = ctypes.windll.user32
+    for vk in vk_codes:
+        user32.keybd_event(vk, 0, 0, 0)
+        time.sleep(0.02)
+    for vk in reversed(vk_codes):
+        user32.keybd_event(vk, 0, KEYEVENTF_KEYUP, 0)
+        time.sleep(0.02)
+
+
+def _resolve_current_simplenite_game():
+    """复用 LS+RS 截图里的原逻辑：从前台进程匹配 Simplenite apps.json。
+
+    返回 Simplenite 里的正式游戏名；识别不到则返回空字符串。
+    """
+    try:
+        hwnd = win32gui.GetForegroundWindow()
+        _, pid = win32process.GetWindowThreadProcessId(hwnd)
+        exe_path = psutil.Process(pid).exe().lower()
+    except Exception:
+        return ""
+    for app in valid_apps:
+        try:
+            if str(app.get("path", "")).lower() == exe_path:
+                return str(app.get("name", ""))
+        except Exception:
+            continue
+    return ""
+
+
+def _snapshot_xbox_dirs():
+    """返回 {目录: {文件路径集合}}，用作触发 Xbox 操作前的 baseline。"""
+    snap = {}
+    for d in find_xbox_screenshot_dirs():
+        try:
+            files = set()
+            for fname in os.listdir(d):
+                fpath = os.path.join(d, fname)
+                if os.path.isfile(fpath) and fname.lower().endswith(
+                    (".png", ".jpg", ".jpeg", ".mp4")
+                ):
+                    files.add(fpath)
+            snap[d] = files
+        except Exception as e:
+            print(f"快照 Xbox 目录 {d} 失败: {e}")
+            snap[d] = set()
+    return snap
+
+
+def _collect_delta_files(baseline_snap, image_only=True):
+    """给定 baseline_snap，返回所有新出现的截图/录屏文件 [(path, mtime)]。"""
+    new_files = []
+    for d in find_xbox_screenshot_dirs():
+        try:
+            old = baseline_snap.get(d, set())
+            for fname in os.listdir(d):
+                fpath = os.path.join(d, fname)
+                if fpath in old:
+                    continue
+                ext = os.path.splitext(fname)[1].lower()
+                if image_only and ext not in (".png", ".jpg", ".jpeg"):
+                    continue
+                if not image_only and ext not in (".png", ".jpg", ".jpeg", ".mp4"):
+                    continue
+                try:
+                    new_files.append((fpath, os.path.getmtime(fpath)))
+                except Exception:
+                    pass
+        except Exception:
+            continue
+    new_files.sort(key=lambda x: x[1], reverse=True)
+    return new_files
+
+
+def _save_xbox_name_mappings():
+    """把内存 settings 里的 xbox_name_mappings 持久化到 settings_path。"""
+    try:
+        with open(settings_path, "w", encoding="utf-8") as f:
+            json.dump(settings, f, indent=4, ensure_ascii=False)
+    except Exception as e:
+        print(f"保存 Xbox 名称映射失败: {e}")
+
+
+def _record_xbox_name_mapping(xbox_name, simplenite_name):
+    """登记一条映射：Xbox 文件名前缀 → Simplenite 游戏名。
+
+    例: _record_xbox_name_mapping("YuanShen", "原神")
+    ScannerThread 扫 Xbox 目录时会用这张表把 YuanShen_*.png 归到"原神"。
+    """
+    try:
+        if not xbox_name or not simplenite_name:
+            return False
+        if "xbox_name_mappings" not in settings:
+            settings["xbox_name_mappings"] = {}
+        mappings = settings["xbox_name_mappings"]
+        old = mappings.get(xbox_name)
+        if old == simplenite_name:
+            return False
+        mappings[xbox_name] = simplenite_name
+        return True
+    except Exception as e:
+        print(f"登记 Xbox 名称映射失败: {e}")
+        return False
+
+
+def _record_xbox_fallback_path(simplenite_name, fpath):
+    """Xbox 用了默认前缀（Screenshot_xxx）时，用完整路径记录归属。
+
+    只在 Xbox Game Bar 没识别到游戏（文件名不是「游戏名_时间.png」
+    而是通用名）时使用。ScannerThread 扫的时候这张表优先级最高。
+
+    set.json 结构:
+      "xbox_fallback_paths": {
+        "MONOMOON": ["C:\\...\\Screenshot 2026_11_30 14_20_33.png"]
+      }
+    """
+    try:
+        if not simplenite_name or not fpath:
+            return False
+        if "xbox_fallback_paths" not in settings:
+            settings["xbox_fallback_paths"] = {}
+        fb = settings["xbox_fallback_paths"]
+        fb.setdefault(simplenite_name, [])
+        abspath = os.path.abspath(fpath)
+        if abspath in fb[simplenite_name]:
+            return False
+        fb[simplenite_name].append(abspath)
+        return True
+    except Exception as e:
+        print(f"登记 Xbox fallback 路径失败: {e}")
+        return False
+
+
+def _extract_xbox_name_from_filename(fname):
+    """从 Xbox 风格文件名里抠出游戏名前缀。
+
+    YuanShen_20261130_120000.png  → "YuanShen"
+    Screenshot_20261130_120000.png → "Screenshot"（系统默认）
+    """
+    m = re.match(
+        r"^(?P<name>.+?)[_\-\s]*(?P<date>\d{8})[_\-T\s]+(?P<time>\d{6})",
+        fname, re.IGNORECASE,
+    )
+    if not m:
+        return ""
+    prefix = m.group("name").strip().rstrip("_-. ")
+    # 去掉末尾可能残留的数字尾巴
+    prefix = re.sub(r"[\d_\-]+$", "", prefix).strip()
+    return prefix
+
+
+def _stage_xbox_files_to_local_screenshot(simplenite_game_name, baseline_snap,
+                                          delay_seconds=4.0, image_only=True):
+    """后台线程：等 delay_seconds 秒，把新生成的 Xbox 截图/录屏文件名前缀
+    映射到 simplenite_game_name，写入 settings["xbox_name_mappings"]。
+
+    这是**一次性登记**：登记过后，所有历史/未来的同前缀截图自动归类。
+    不再复制文件，不记录单张路径。
+
+    image_only=True 只看图片（截图）；=False 也看 mp4（录屏），
+    用于录屏触发后的名称映射登记。
+
+    解析策略（更稳）：Worker 跑时已经是几秒之后，游戏一定在前台了，
+    所以**重新解析一次前台游戏名**作为权威值，比"发快捷键前的瞬间解析"更准。
+    """
+    def _worker():
+        try:
+            time.sleep(max(0.5, delay_seconds))
+            new_files = _collect_delta_files(baseline_snap, image_only=image_only)
+            if not new_files:
+                kind = "截图" if image_only else "录屏"
+                print(f"[Xbox 归档] 没发现新{kind}文件")
+                return
+            # —— 关键：在 Worker 里重新解析前台游戏，比入口时刻更靠谱 ——
+            target_game = (_resolve_current_simplenite_game() or simplenite_game_name or "").strip()
+            if not target_game:
+                # 前台不是 Simplenite 管的游戏，没法登记映射，直接放弃
+                print("[Xbox 归档] 前台不是 Simplenite 管理的游戏，跳过登记")
+                return
+            print(f"[Xbox 归档] 发现 {len(new_files)} 个新文件，前台游戏={target_game}")
+            changed = False
+            for fpath, _mtime in new_files:
+                fname = os.path.basename(fpath)
+                xbox_name = _extract_xbox_name_from_filename(fname)
+                if not xbox_name:
+                    print(f"[Xbox 归档] 文件名无法提取前缀: {fname} → 用 fallback 路径记录")
+                    # 提取不到前缀（通常是 Screenshot 2026_... 默认名）
+                    # → 用逐文件路径记录（只对这种特例，正常前缀不走这里）
+                    if _record_xbox_fallback_path(target_game, fpath):
+                        changed = True
+                    continue
+                if xbox_name.lower() == "screenshot":
+                    # Xbox 没识别到游戏，用了默认前缀 → 也走 fallback 路径记录
+                    print(f"[Xbox 归档] 默认前缀 'Screenshot' → fallback 路径记录")
+                    if _record_xbox_fallback_path(target_game, fpath):
+                        changed = True
+                    continue
+                if _record_xbox_name_mapping(xbox_name, target_game):
+                    print(f"Xbox 名称映射: '{xbox_name}' → '{target_game}'")
+                    changed = True
+            if changed:
+                _save_xbox_name_mappings()
+                print(f"[Xbox 归档] 已持久化 xbox_name_mappings / xbox_fallback_paths")
+        except Exception as e:
+            print(f"Xbox 截图后处理异常: {e}")
+            import traceback
+            traceback.print_exc()
+
+    t = _threading.Thread(target=_worker, daemon=True)
+    t.start()
+    return t
+
+
+def _exe_path_of_hwnd(hwnd):
+    """返回窗口所属进程的可执行文件路径（已归一化小写），失败返回空串。"""
+    try:
+        _, pid = win32process.GetWindowThreadProcessId(hwnd)
+        if not pid:
+            return ""
+        return os.path.normcase(os.path.normpath(psutil.Process(pid).exe()))
+    except Exception:
+        return ""
+
+
+def _find_game_window(game_path):
+    """在顶层窗口中找到目标游戏 exe 的最佳可见窗口句柄，失败返回 0。
+
+    优先：有标题、非最小化的可见窗口。
+    """
+    if not game_path:
+        return 0
+    target = os.path.normcase(os.path.normpath(game_path))
+    candidates = []
+
+    def _cb(hwnd, _):
+        try:
+            if not win32gui.IsWindowVisible(hwnd):
+                return
+            if _exe_path_of_hwnd(hwnd) != target:
+                return
+            candidates.append(hwnd)
+        except Exception:
+            pass
+
+    try:
+        win32gui.EnumWindows(_cb, None)
+    except Exception:
+        pass
+    if not candidates:
+        return 0
+    titled = [h for h in candidates if win32gui.GetWindowText(h)]
+    pool = titled if titled else candidates
+    for h in pool:
+        if not win32gui.IsIconic(h):
+            return h
+    return pool[0]
+
+
+def _force_foreground(hwnd):
+    """把指定窗口强制拉到前台。
+
+    Windows 有前台锁，普通 SetForegroundWindow 可能静默失败；
+    用 AttachThreadInput 把当前线程附加到前台线程即可绕过。
+    """
+    if not hwnd:
+        return
+    try:
+        if win32gui.IsIconic(hwnd):
+            win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
+        try:
+            fg = win32gui.GetForegroundWindow()
+            fg_tid, _ = win32process.GetWindowThreadProcessId(fg)
+            cur_tid = win32api.GetCurrentThreadId()
+            attached = False
+            if fg_tid and fg_tid != cur_tid:
+                win32process.AttachThreadInput(cur_tid, fg_tid, True)
+                attached = True
+            win32gui.SetForegroundWindow(hwnd)
+            if attached:
+                win32process.AttachThreadInput(cur_tid, fg_tid, False)
+        except Exception:
+            try:
+                win32gui.SetForegroundWindow(hwnd)
+            except Exception:
+                pass
+        try:
+            win32gui.BringWindowToTop(hwnd)
+        except Exception:
+            pass
+    except Exception:
+        pass
+
+
+def _is_foreground_game(game_path):
+    """当前前台窗口是否属于 game_path（归一化比较）。"""
+    if not game_path:
+        return False
+    target = os.path.normcase(os.path.normpath(game_path))
+    try:
+        hwnd = win32gui.GetForegroundWindow()
+        if not hwnd:
+            return False
+        return _exe_path_of_hwnd(hwnd) == target
+    except Exception:
+        return False
+
+
+def _ensure_game_foreground(game_path, timeout_ms=1800):
+    """轮询确认目标游戏在前台；否则反复把它拉到前台。
+
+    返回 True=确认成功；False=超时仍未确认。
+    game_path 为空时直接返回 True（不阻塞，用于 LS+RS 这种无明确目标的路径）。
+    注意：在 GUI 线程同步执行，总阻塞不超过 timeout_ms；此时 Simplenite 已隐藏，可接受。
+    """
+    if not game_path:
+        return True
+    deadline = time.time() + timeout_ms / 1000.0
+    while time.time() < deadline:
+        if _is_foreground_game(game_path):
+            return True
+        hwnd = _find_game_window(game_path)
+        if hwnd:
+            _force_foreground(hwnd)
+        time.sleep(0.12)
+    return _is_foreground_game(game_path)
+
+
+def trigger_xbox_record(expected_game_path=None):
+    """触发 Win+Alt+R 开启/关闭 Xbox Game Bar 屏幕录制。
+
+    expected_game_path: 目标游戏 exe 路径。若提供，会先确认该游戏确实在前台
+    （否则反复把它拉到前台），确认失败则不发送快捷键，避免录到别的软件。
+    返回按下快捷键瞬间解析到的 Simplenite 游戏名；取消时返回 None。
+    """
+    VK_WIN = 0x5B
+    VK_MENU = 0x12
+    VK_R = 0x52
+
+    if not _ensure_game_foreground(expected_game_path):
+        print(f"[Xbox 录制] 未确认游戏在前台，已取消录制: {expected_game_path}")
+        return None
+
+    game = _resolve_current_simplenite_game()
+    snap = _snapshot_xbox_dirs()
+    _send_key_combo(VK_WIN, VK_MENU, VK_R)
+    # 录屏是 mp4：开始录制时无新文件；停止录制时（再次按 Win+Alt+R）
+    # mp4 会在几秒后写出，image_only=False 让 Worker 能扫到 mp4 并登记
+    # 文件名前缀映射（如 YuanShen_xxx.mp4 → 原神）。
+    _stage_xbox_files_to_local_screenshot(
+        game, snap, delay_seconds=5.0, image_only=False,
+    )
+    return game
+
+
+def trigger_xbox_screenshot(expected_game_path=None):
+    """触发 Win+Alt+PrtScrn 让 Xbox Game Bar 截取当前游戏画面。
+
+    expected_game_path: 目标游戏 exe 路径。若提供，会先确认该游戏在前台，
+    确认失败则不发送快捷键，避免截到别的软件。
+    返回按下快捷键瞬间解析到的 Simplenite 游戏名（仅供 toast 提示）；取消返回 None。
+    实际归档映射由后台 Worker 在几秒后重新解析前台游戏名来登记。
+    """
+    VK_WIN = 0x5B
+    VK_MENU = 0x12
+    VK_SNAPSHOT = 0x2C
+
+    if not _ensure_game_foreground(expected_game_path):
+        print(f"[Xbox 截图] 未确认游戏在前台，已取消截图: {expected_game_path}")
+        return None
+
+    # 入口时刻的前台解析（仅供 toast 提示；Worker 会重新解析）
+    game = _resolve_current_simplenite_game()
+    print(f"[Xbox 截图] 入口解析游戏={game or '(空)'}")
+    snap = _snapshot_xbox_dirs()
+    _send_key_combo(VK_WIN, VK_MENU, VK_SNAPSHOT)
+    # 5s 等待：游戏刚启动 + Xbox 首次截图 = 较慢；5s 足够覆盖
+    _stage_xbox_files_to_local_screenshot(game, snap, delay_seconds=5.0)
+    return game
+
+
+def find_xbox_screenshot_dirs():
+    """返回 Xbox Game Bar 可能保存截图的所有目录列表。
+
+    优先级：
+      1. 用户视频库下的 Captures 文件夹（Win+Alt+PrtScrn 默认存放位置）
+      2. 各 Xbox 相关 AppX 包的 GameDVR 子目录
+    只有实际存在的目录会被返回。
+    """
+    dirs = []
+
+    # 1) 视频库\Captures
+    try:
+        video_root = os.path.join(os.path.expanduser("~"), "Videos", "Captures")
+        if os.path.isdir(video_root):
+            dirs.append(video_root)
+    except Exception:
+        pass
+
+    # 2) 各 Microsoft.XboxGamingOverlay_* 或 Microsoft.Windows.ShellExperienceHost_* 包下的 GameDVR
+    local_appdata = os.environ.get("LOCALAPPDATA", "")
+    if local_appdata:
+        pkgs_root = os.path.join(local_appdata, "Packages")
+        if os.path.isdir(pkgs_root):
+            try:
+                for entry in os.listdir(pkgs_root):
+                    if ("XboxGamingOverlay" in entry or "ShellExperienceHost" in entry
+                            or "WindowsTerminal" in entry):
+                        candidate = os.path.join(
+                            pkgs_root, entry, "LocalState", "GameDVR"
+                        )
+                        if os.path.isdir(candidate):
+                            dirs.append(candidate)
+            except Exception:
+                pass
+
+    # 去重并返回
+    seen = set()
+    result = []
+    for d in dirs:
+        real = os.path.realpath(d)
+        if real not in seen:
+            seen.add(real)
+            result.append(d)
+    return result
+
+
 class _DebugStream(QObject):
     message_signal = pyqtSignal(str)
 
@@ -1186,40 +1645,721 @@ class MonitorRunningAppsThread(QThread):
         """停止线程"""
         self.running = False
         self.wait()  # 等待线程结束
+
+
+# ==================== 视频缩略图 / 播放 ====================
+def _is_video_path(path):
+    return bool(path) and os.path.splitext(str(path))[1].lower() in VIDEO_EXTS
+
+
+def _video_thumb_cache_dir():
+    base = os.environ.get("TEMP") or os.environ.get("TMP") or program_directory
+    d = os.path.join(base, "simplenite_videothumb")
+    try:
+        os.makedirs(d, exist_ok=True)
+    except Exception:
+        pass
+    return d
+
+
+# 缩略图缓存版本号：取帧方式变更时递增，旧缓存（如全白的 grab 图）自动失效。
+_VIDEO_THUMB_CACHE_VERSION = 2
+
+
+def _video_thumb_cache_path(path):
+    try:
+        import hashlib
+        mtime = int(os.path.getmtime(path))
+        h = hashlib.md5(os.path.abspath(path).encode("utf-8")).hexdigest()[:16]
+        name = f"v{_VIDEO_THUMB_CACHE_VERSION}_{h}_{mtime}.png"
+        return os.path.join(_video_thumb_cache_dir(), name)
+    except Exception:
+        return None
+
+
+def make_video_placeholder_thumb(icon_size):
+    """生成视频占位缩略图：深色背景 + 居中 ▶ 图标。"""
+    w = max(64, int(icon_size))
+    h = max(36, int(icon_size * 9 / 16))
+    pm = QPixmap(w, h)
+    pm.fill(QColor("#1e1e1e"))
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.Antialiasing, True)
+    # 半透明大圆 + 三角播放符号
+    cx, cy, r = w / 2, h / 2, min(w, h) * 0.22
+    p.setBrush(QColor(0, 0, 0, 150))
+    p.setPen(Qt.NoPen)
+    p.drawEllipse(QPoint(int(cx), int(cy)), int(r), int(r))
+    p.setBrush(QColor(255, 255, 255, 230))
+    tri = QtGui.QPolygonF([
+        QPoint(int(cx - r * 0.4), int(cy - r * 0.5)),
+        QPoint(int(cx - r * 0.4), int(cy + r * 0.5)),
+        QPoint(int(cx + r * 0.6), int(cy)),
+    ])
+    p.drawPolygon(tri)
+    p.end()
+    return pm
+
+
+def draw_play_overlay(pixmap):
+    """在已有的视频首帧缩略图中心画一个半透明 ▶ 角标，标识可播放。"""
+    if pixmap is None or pixmap.isNull():
+        return pixmap
+    pm = QPixmap(pixmap)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.Antialiasing, True)
+    w, h = pm.width(), pm.height()
+    cx, cy, r = w / 2, h / 2, min(w, h) * 0.20
+    p.setBrush(QColor(0, 0, 0, 140))
+    p.setPen(Qt.NoPen)
+    p.drawEllipse(QPoint(int(cx), int(cy)), int(r), int(r))
+    p.setBrush(QColor(255, 255, 255, 235))
+    tri = QtGui.QPolygonF([
+        QPoint(int(cx - r * 0.4), int(cy - r * 0.5)),
+        QPoint(int(cx - r * 0.4), int(cy + r * 0.5)),
+        QPoint(int(cx + r * 0.6), int(cy)),
+    ])
+    p.drawPolygon(tri)
+    p.end()
+    return pm
+
+
+class VideoThumbnailExtractor(QObject):
+    """主线程异步提取视频缩略图（QMediaPlayer + QVideoProbe）。
+
+    注意：QVideoWidget 放在屏幕外 show() 后 grab() 在 Windows WMF 后端只能
+    抓到一张全白的窗口背景，拿不到视频画面；这里改用 QVideoProbe 直接从解码
+    管线接收 QVideoFrame，再转成 QImage/QPixmap。
+
+    QMediaPlayer 只能在主线程创建和驱动，因此队列保持低开销：
+    每个视频只 seek 一次、只取第一张非纯色帧，然后立刻 stop 播下一个。
+    带磁盘缓存。
+    """
+    thumbnail_ready = pyqtSignal(str, QPixmap)
+    extract_failed = pyqtSignal(str)
+
+    def __init__(self):
+        super().__init__()
+        self._queue = []
+        self._busy = False
+        self._current = None
+        self._player = None
+        self._video_widget = None
+        self._probe = None
+        self._timer = None
+        self._got_frame = False
+        self._seek_done = False
+        self._last_frame_check = 0.0
+
+    def extract(self, path):
+        if not VIDEO_SUPPORT:
+            self.extract_failed.emit(path)
+            return
+        cache = _video_thumb_cache_path(path)
+        if cache and os.path.isfile(cache):
+            pm = QPixmap(cache)
+            if not pm.isNull() and not self._is_blank(pm):
+                self.thumbnail_ready.emit(path, pm)
+                return
+            # 旧缓存是无效的空白帧，删掉重新提取
+            try:
+                os.remove(cache)
+            except Exception:
+                pass
+        if path in self._queue or path == self._current:
+            return
+        self._queue.append(path)
+        if not self._busy:
+            self._start_next()
+
+    def stop(self):
+        """窗口关闭时停止队列，避免后台继续解码视频。"""
+        self._queue.clear()
+        try:
+            if self._timer:
+                self._timer.stop()
+        except Exception:
+            pass
+        try:
+            if self._player:
+                self._player.stop()
+        except Exception:
+            pass
+        self._current = None
+        self._got_frame = False
+        self._busy = False
+
+    def _start_next(self):
+        if not self._queue:
+            self._busy = False
+            return
+        self._busy = True
+        self._current = self._queue.pop(0)
+        self._got_frame = False
+        self._seek_done = False
+        self._last_frame_check = 0.0
+        if self._player is None:
+            self._player = QMediaPlayer()
+            # QVideoProbe 只有在 player 有 video output 时才会收到帧；
+            # 这里挂一个始终不显示的 QVideoWidget 即可，无需 show()。
+            self._video_widget = QVideoWidget()
+            self._video_widget.setWindowFlags(Qt.Tool | Qt.FramelessWindowHint)
+            self._video_widget.setGeometry(-10000, -10000, 320, 180)
+            self._player.setVideoOutput(self._video_widget)
+            self._player.positionChanged.connect(self._on_position_changed)
+            self._player.mediaStatusChanged.connect(self._on_media_status)
+            self._probe = QVideoProbe(self)
+            self._probe.setSource(self._player)
+            self._probe.videoFrameProbed.connect(self._on_video_frame)
+        try:
+            self._player.stop()
+            self._player.setMedia(QMediaContent(_QtQUrl.fromLocalFile(self._current)))
+            self._player.setMuted(True)
+            self._player.setVolume(0)
+            self._player.play()
+        except Exception as e:
+            print(f"视频缩略图: play 失败 {self._current}: {e}")
+            self._fail_current()
+            return
+        if self._timer is None:
+            self._timer = QTimer(self)
+            self._timer.setSingleShot(True)
+            self._timer.timeout.connect(self._on_timeout)
+        self._timer.start(5000)
+
+    def _on_media_status(self, status):
+        if status == QMediaPlayer.InvalidMedia:
+            print(f"视频缩略图: 媒体无法解码 {self._current}")
+            self._fail_current()
+            return
+        # 兜底：positionChanged 不来时，LoadedMedia 也触发一次 seek
+        if status == QMediaPlayer.LoadedMedia and not self._seek_done:
+            self._do_seek()
+
+    def _on_position_changed(self, pos):
+        if self._got_frame:
+            return
+        # 开始播放后 seek 到 1 秒附近，避开片头纯黑帧
+        if pos > 0 and not self._seek_done:
+            self._do_seek()
+
+    def _do_seek(self):
+        if self._seek_done:
+            return
+        self._seek_done = True
+        try:
+            dur = self._player.duration()
+            target = min(1000, dur // 4) if dur > 0 else 1000
+            self._player.setPosition(max(0, target))
+        except Exception:
+            pass
+
+    def _on_video_frame(self, frame):
+        """QVideoProbe 回调：seek 之后收到的第一张非纯色帧作为缩略图。"""
+        if self._got_frame or self._current is None or not self._seek_done:
+            return
+        if not frame.isValid():
+            return
+        # 4K 视频逐帧转 QImage 很贵；取帧检查限流到约 6 次/秒
+        now = time.time()
+        if now - self._last_frame_check < 0.15:
+            return
+        self._last_frame_check = now
+        img = frame.image()
+        if img is None or img.isNull():
+            return
+        # QVideoFrame 的缓冲区会被复用，必须先 copy；4K 帧先缩小再转 QPixmap
+        img = img.copy()
+        try:
+            max_w = 512
+            if img.width() > max_w:
+                img = img.scaled(max_w, max_w, Qt.KeepAspectRatio,
+                                 Qt.FastTransformation)
+        except Exception:
+            pass
+        pm = QPixmap.fromImage(img)
+        if pm.isNull() or self._is_blank(pm):
+            return
+        self._accept_frame(pm)
+
+    def _accept_frame(self, pm):
+        if self._got_frame:
+            return
+        self._got_frame = True
+        try:
+            cache = _video_thumb_cache_path(self._current)
+            if cache:
+                pm.save(cache, "PNG")
+            self.thumbnail_ready.emit(self._current, pm)
+        except Exception as e:
+            print(f"视频缩略图: 保存缓存失败 {self._current}: {e}")
+        self._finish_current()
+
+    @staticmethod
+    def _is_blank(pm):
+        """判断是否为纯色/空白帧（离屏 grab 的全白图、全黑片头都算无效）。
+
+        抽样缩略图，若 97% 以上像素颜色完全一致则视为空白，避免缓存垃圾图。
+        """
+        try:
+            img = pm.toImage()
+            if img.isNull():
+                return True
+            img = img.convertToFormat(QImage.Format_RGB32).scaled(
+                24, 24, Qt.IgnoreAspectRatio, Qt.FastTransformation)
+            counts = {}
+            total = 0
+            for y in range(img.height()):
+                for x in range(img.width()):
+                    c = img.pixel(x, y)
+                    counts[c] = counts.get(c, 0) + 1
+                    total += 1
+            if total == 0:
+                return True
+            return max(counts.values()) / total > 0.97
+        except Exception:
+            return False
+
+    def _on_timeout(self):
+        if not self._got_frame:
+            print(f"视频缩略图: 超时未拿到帧 {self._current}")
+            self._fail_current()
+
+    def _fail_current(self):
+        path = self._current
+        self.extract_failed.emit(path)
+        self._finish_current()
+
+    def _finish_current(self):
+        try:
+            if self._timer:
+                self._timer.stop()
+        except Exception:
+            pass
+        try:
+            if self._player:
+                self._player.stop()
+        except Exception:
+            pass
+        self._current = None
+        self._got_frame = False
+        QTimer.singleShot(120, self._start_next)
+
+
+class VideoPlayerDialog(QDialog):
+    """全屏视频播放器（QMediaPlayer + QVideoWidget），带底部控制条。
+
+    鼠标：单击画面 播放/暂停；底部控制条可拖动进度、点按钮；
+    手柄/键盘：A/空格 播放暂停，B/Esc 关闭，左右快退/快进 5s。
+    """
+    # 解码失败转系统播放器时发出，告诉截图窗口不要把焦点抢回来
+    skip_focus_restore = pyqtSignal()
+
+    def __init__(self, path, parent=None, scale_factor=1.0):
+        super().__init__(parent)
+        self.path = path
+        self.scale_factor = scale_factor
+        sc = max(0.8, float(scale_factor) if scale_factor else 1.0)
+        # 独立顶层窗口（parent 传 None）：不挂在主窗口/截图窗口下，
+        # 关闭时不会连带改变它们的激活状态与键盘/手柄事件分发。
+        # Qt.Tool 不进任务栏，WindowStaysOnTop 保证全屏置顶。
+        self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
+        self.setAttribute(Qt.WA_DeleteOnClose)
+        self.setMouseTracking(True)
+        self._seeking = False
+        self._controls_visible = True
+
+        self._player = QMediaPlayer()
+        self._video = QVideoWidget()
+        # 让鼠标事件穿透视频区到本对话框，便于 点击切换播放/移动显示控制条；
+        # 控制条不透明，自行处理其上的点击。
+        self._video.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self._player.setVideoOutput(self._video)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+        root.addWidget(self._video, 1)
+
+        # —— 底部控制条 ——
+        self._ctrl_bar = QFrame(self)
+        self._ctrl_bar.setObjectName("videoCtrlBar")
+        self._ctrl_bar.setStyleSheet(f"""
+            QFrame#videoCtrlBar {{ background-color: rgba(0,0,0,175); }}
+            QPushButton {{ color: white; background: transparent; border: none;
+                           font-size: {int(18*sc)}px; padding: {int(6*sc)}px {int(10*sc)}px; }}
+            QPushButton:hover {{ background-color: rgba(255,255,255,35); border-radius: 4px; }}
+            QLabel {{ color: white; font-size: {int(13*sc)}px; padding: 0 {int(6*sc)}px; }}
+            QSlider::groove:horizontal {{ height: {int(4*sc)}px; background: rgba(255,255,255,80); border-radius: 2px; }}
+            QSlider::handle:horizontal {{ background: white; width: {int(12*sc)}px; margin: -{int(5*sc)}px 0; border-radius: {int(6*sc)}px; }}
+            QSlider::sub-page:horizontal {{ background: #4a9eff; border-radius: 2px; }}
+        """)
+        bar_lay = QHBoxLayout(self._ctrl_bar)
+        bar_lay.setContentsMargins(int(12*sc), int(6*sc), int(12*sc), int(6*sc))
+        bar_lay.setSpacing(int(6*sc))
+
+        self._btn_play = QPushButton("⏸")
+        self._btn_play.setFixedWidth(int(42*sc))
+        self._btn_play.setCursor(Qt.PointingHandCursor)
+        self._btn_play.clicked.connect(self._toggle_play)
+        bar_lay.addWidget(self._btn_play)
+
+        self._label_time = QLabel("00:00 / 00:00")
+        bar_lay.addWidget(self._label_time)
+
+        self._slider = QSlider(Qt.Horizontal)
+        self._slider.setRange(0, 0)
+        self._slider.setCursor(Qt.PointingHandCursor)
+        self._slider.sliderMoved.connect(self._on_slider_moved)
+        self._slider.sliderReleased.connect(self._on_slider_released)
+        bar_lay.addWidget(self._slider, 1)
+
+        self._btn_close = QPushButton("✕")
+        self._btn_close.setFixedWidth(int(42*sc))
+        self._btn_close.setCursor(Qt.PointingHandCursor)
+        self._btn_close.clicked.connect(self.close)
+        bar_lay.addWidget(self._btn_close)
+
+        root.addWidget(self._ctrl_bar)
+
+        # 控制条 3s 无操作自动隐藏
+        self._hide_timer = QTimer(self)
+        self._hide_timer.setSingleShot(True)
+        self._hide_timer.timeout.connect(self._hide_controls)
+        self._schedule_hide()
+
+        self._player.durationChanged.connect(self._on_duration_changed)
+        self._player.positionChanged.connect(self._on_position_changed)
+        self._player.stateChanged.connect(self._on_state_changed)
+        self._fallback_done = False
+        self._player.error.connect(self._on_media_error)
+
+        self._player.setMedia(QMediaContent(_QtQUrl.fromLocalFile(path)))
+        self._player.play()
+
+        # 兜底：若 QtMultimedia 解码失败（环境缺解码器）会黑屏，
+        # 5 秒内没开始播放则自动改用系统默认播放器打开。
+        self._fallback_watchdog = QTimer(self)
+        self._fallback_watchdog.setSingleShot(True)
+        self._fallback_watchdog.timeout.connect(self._check_fallback)
+        self._fallback_watchdog.start(5000)
+
+        self.showFullScreen()
+        self.raise_()
+
+    # ---------- 控制条显隐 ----------
+    def _schedule_hide(self):
+        self._hide_timer.start(3000)
+
+    def _show_controls(self):
+        if not self._controls_visible:
+            self._controls_visible = True
+            self._ctrl_bar.setVisible(True)
+        self._schedule_hide()
+
+    def _hide_controls(self):
+        if self._controls_visible:
+            self._controls_visible = False
+            self._ctrl_bar.setVisible(False)
+
+    def mouseMoveEvent(self, e):
+        self._show_controls()
+        super().mouseMoveEvent(e)
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.LeftButton and not self._ctrl_bar.geometry().contains(e.pos()):
+            self._toggle_play()
+        super().mousePressEvent(e)
+
+    # ---------- 播放控制 ----------
+    @staticmethod
+    def _fmt(ms):
+        if ms is None or ms < 0:
+            ms = 0
+        s = int(ms) // 1000
+        return f"{s // 60:02d}:{s % 60:02d}"
+
+    def _toggle_play(self):
+        try:
+            if self._player.state() == QMediaPlayer.PlayingState:
+                self._player.pause()
+            else:
+                self._player.play()
+        except Exception:
+            pass
+        self._show_controls()
+
+    def _on_state_changed(self, state):
+        self._btn_play.setText("⏸" if state == QMediaPlayer.PlayingState else "▶")
+
+    def _on_duration_changed(self, dur):
+        self._slider.setRange(0, dur)
+        self._update_time_label()
+
+    def _on_position_changed(self, pos):
+        if not self._seeking:
+            self._slider.blockSignals(True)
+            self._slider.setValue(pos)
+            self._slider.blockSignals(False)
+        self._update_time_label()
+
+    def _update_time_label(self):
+        try:
+            self._label_time.setText(
+                f"{self._fmt(self._player.position())} / {self._fmt(self._player.duration())}"
+            )
+        except Exception:
+            pass
+
+    def _on_slider_moved(self, pos):
+        self._seeking = True
+        self._show_controls()
+        self._update_time_label()
+
+    def _on_slider_released(self):
+        self._seeking = False
+        try:
+            self._player.setPosition(self._slider.value())
+        except Exception:
+            pass
+
+    def _on_media_error(self, err):
+        if self._fallback_done:
+            return
+        try:
+            print(f"视频播放器错误({err}) {self._player.errorString()}，改用系统播放器")
+        except Exception:
+            pass
+        self._open_with_system_player()
+
+    def _check_fallback(self):
+        if self._fallback_done:
+            return
+        try:
+            playing = self._player.state() == QMediaPlayer.PlayingState
+        except Exception:
+            playing = False
+        if self._player.duration() == 0 and self._player.position() == 0 and not playing:
+            print(f"视频播放器 5s 内未开始播放，改用系统播放器: {self.path}")
+            self._open_with_system_player()
+
+    def _open_with_system_player(self):
+        self._fallback_done = True
+        try:
+            self._fallback_watchdog.stop()
+        except Exception:
+            pass
+        try:
+            # 系统播放器会自己抢前台，通知截图窗口别再把焦点收回
+            self.skip_focus_restore.emit()
+        except Exception:
+            pass
+        try:
+            self._player.stop()
+        except Exception:
+            pass
+        try:
+            os.startfile(self.path)  # noqa
+        except Exception as e:
+            print(f"系统播放器打开失败: {e}")
+        self.close()
+
+    def closeEvent(self, e):
+        try:
+            self._fallback_watchdog.stop()
+        except Exception:
+            pass
+        try:
+            self._player.stop()
+        except Exception:
+            pass
+        super().closeEvent(e)
+
+    def handle_gamepad_input(self, action):
+        if action in ("B", "START"):
+            self.close()
+        elif action in ("A",):
+            self._toggle_play()
+        elif action in ("LEFT",):
+            try:
+                self._player.setPosition(max(0, self._player.position() - 5000))
+            except Exception:
+                pass
+            self._show_controls()
+        elif action in ("RIGHT",):
+            try:
+                dur = self._player.duration()
+                self._player.setPosition(min(dur, self._player.position() + 5000) if dur > 0 else self._player.position() + 5000)
+            except Exception:
+                pass
+            self._show_controls()
+
+    def keyPressEvent(self, e):
+        if e.key() in (Qt.Key_Escape, Qt.Key_Backspace, Qt.Key_Q):
+            self.close()
+        elif e.key() in (Qt.Key_Space, Qt.Key_Return):
+            self._toggle_play()
+        elif e.key() == Qt.Key_Left:
+            try:
+                self._player.setPosition(max(0, self._player.position() - 5000))
+            except Exception:
+                pass
+            self._show_controls()
+        elif e.key() == Qt.Key_Right:
+            try:
+                self._player.setPosition(self._player.position() + 5000)
+            except Exception:
+                pass
+            self._show_controls()
+
+
 class ScreenshotScannerThread(QThread):
-    """后台线程用于扫描截图目录"""
-    screenshots_scanned = pyqtSignal(list)  # 信号，用于通知主线程扫描完成
+    """后台线程用于扫描 Xbox Game Bar 系统截图目录
+
+    扫描顺序：
+      1. Windows 内置 Win+Alt+PrtScrn / Win+Alt+R 生成的系统截图/录屏
+         （~\\Videos\\Captures、XboxGamingOverlay 的 GameDVR 临时目录等）
+      2. 兼容：旧的 ./screenshot/{game}/ 目录（pyautogui 截图遗留）
+
+    输出结构保持不变： [(path, game_name, mtime), ...]
+    """
+    screenshots_scanned = pyqtSignal(list)
+
+    # 匹配 Xbox Game Bar 截图文件名： AppName_20241201_205921.png /
+    # Screenshot_20241201_205921.png / 20241201_205921.png 等
+    _XBOX_SCREENSHOT_RE = re.compile(
+        r"^(?P<name>.+?)[_\-\s]*(?P<date>\d{8})[_\-T\s]+(?P<time>\d{6})"
+        r"(?:\s*\(\d+\))?\.(?P<ext>png|jpg|jpeg)$",
+        re.IGNORECASE,
+    )
 
     def __init__(self):
         super().__init__()
         self.running = True
 
     def stop(self):
-        """停止线程"""
         self.running = False
-        self.wait()  # 等待线程结束
+        self.wait()
+
+    @classmethod
+    def _guess_game_name(cls, fname):
+        """从 Xbox 风格的文件名中解析游戏名；解析不出时返回 'other'。
+
+        同时支持截图(.png/.jpg/.jpeg)和录屏(.mp4/.mkv/.mov 等)。
+        """
+        name_lower = fname.lower()
+        media_exts = (".png", ".jpg", ".jpeg") + tuple(VIDEO_EXTS)
+        if not name_lower.endswith(media_exts):
+            return None
+
+        # 尝试按时间戳切分前缀
+        m = cls._XBOX_SCREENSHOT_RE.match(fname)
+        if m:
+            prefix = m.group("name").strip().rstrip("_-. ")
+            if prefix and not prefix.lower().startswith("screenshot"):
+                # 再尝试去掉数字尾巴
+                prefix = re.sub(r"[\d_\-]+$", "", prefix).strip()
+                if prefix:
+                    return prefix
+
+        return "other"
 
     def run(self):
-        """扫描截图目录，加载文件路径和元数据"""
         all_screenshots = []
-        base_dir = "screenshot"
-        if self.running and os.path.isdir(base_dir):
-            for game in os.listdir(base_dir):
-                if not self.running:  # 检查是否需要停止
+
+        # 预加载两张映射表
+        # ① xbox_fallback_paths: {Simplenite游戏名: [完整文件路径]} —— 最高优先级
+        #    仅在 Xbox 用了默认前缀（Screenshot_xxx）时登记
+        # ② xbox_name_mappings: {Xbox文件名前缀: Simplenite游戏名}
+        fallback_paths = settings.get("xbox_fallback_paths") or {}
+        name_mappings = settings.get("xbox_name_mappings") or {}
+
+        # ---------- 0) Fallback 路径（最高优先级，完整路径精确匹配）----------
+        # Xbox 没识别到游戏时截图命名是通用的 Screenshot 2026_...png
+        # 靠前缀分不出来，所以用 Worker 记录的完整路径来归类
+        dedup = set()
+        for game, path_list in fallback_paths.items():
+            for fpath in path_list:
+                if not self.running:
                     break
-                game_dir = os.path.join(base_dir, game)
-                if os.path.isdir(game_dir):
+                try:
+                    if not os.path.isfile(fpath):
+                        continue
+                    abspath = os.path.abspath(fpath)
+                    if abspath in dedup:
+                        continue
+                    dedup.add(abspath)
+                    ts = os.path.getmtime(fpath)
+                    all_screenshots.append((abspath, game, ts))
+                except Exception:
+                    continue
+
+        # ---------- 1) Xbox Game Bar 系统截图/录屏 ----------
+        # 文件名如 YuanShen_20261130_120000.png / .mp4
+        # 用 name_mappings 把 "YuanShen" 翻译成 "原神"
+        media_exts = (".png", ".jpg", ".jpeg") + tuple(VIDEO_EXTS)
+        xbox_dirs = find_xbox_screenshot_dirs()
+        for d in xbox_dirs:
+            if not self.running:
+                break
+            try:
+                for fname in os.listdir(d):
+                    if not self.running:
+                        break
+                    fpath = os.path.join(d, fname)
+                    if not os.path.isfile(fpath):
+                        continue
+                    ext = os.path.splitext(fname)[1].lower()
+                    if ext not in media_exts:
+                        continue
+                    abspath = os.path.abspath(fpath)
+                    # 已在 fallback 里收录过就跳过
+                    if abspath in dedup:
+                        continue
+                    # 先抠 Xbox 文件名前缀
+                    xbox_name = _extract_xbox_name_from_filename(fname)
+                    if xbox_name and xbox_name in name_mappings:
+                        # ✅ 命中映射表：用 Simplenite 自己的游戏名（权威）
+                        game = name_mappings[xbox_name]
+                    else:
+                        # 未登记过：退回文件名正则猜测
+                        game = self._guess_game_name(fname) or "other"
+                    ts = os.path.getmtime(fpath)
+                    all_screenshots.append((abspath, game, ts))
+                    dedup.add(abspath)
+            except Exception as e:
+                print(f"扫描 Xbox 截图目录 {d} 失败: {e}")
+
+        # ---------- 2) 兼容：旧 pyautogui 截图目录 ----------
+        legacy_dir = os.path.join(program_directory, "screenshot")
+        if self.running and os.path.isdir(legacy_dir):
+            try:
+                for game in os.listdir(legacy_dir):
+                    if not self.running:
+                        break
+                    game_dir = os.path.join(legacy_dir, game)
+                    if not os.path.isdir(game_dir):
+                        continue
                     for fname in os.listdir(game_dir):
-                        if not self.running:  # 检查是否需要停止
+                        if not self.running:
                             break
-                        if fname.lower().endswith(".png"):
-                            path = os.path.join(game_dir, fname)
-                            ts = os.path.getmtime(path)
-                            all_screenshots.append((path, game, ts))
-        
-        if self.running:  # 只有在没有停止的情况下才发送信号
-            all_screenshots.sort(key=lambda x: x[2], reverse=True)
-            self.screenshots_scanned.emit(all_screenshots)
+                        if not fname.lower().endswith((".png", ".jpg", ".jpeg")):
+                            continue
+                        path = os.path.join(game_dir, fname)
+                        ts = os.path.getmtime(path)
+                        all_screenshots.append((os.path.abspath(path), game, ts))
+            except Exception as e:
+                print(f"扫描旧截图目录 {legacy_dir} 失败: {e}")
+
+        # 去重 + 排序（路径为 key）
+        dedup = {}
+        for item in all_screenshots:
+            dedup.setdefault(item[0], item)
+        merged = list(dedup.values())
+        merged.sort(key=lambda x: x[2], reverse=True)
+
+        if self.running:
+            self.screenshots_scanned.emit(merged)
 
 class ScreenshotLoaderThread(QThread):
     """后台线程用于加载和缩放图片"""
@@ -1248,10 +2388,20 @@ class ScreenshotLoaderThread(QThread):
             try:
                 if 0 <= idx < len(self.screenshots):
                     path, game, ts = self.screenshots[idx]
-                    pixmap = QtGui.QPixmap(path)
-                    thumb = pixmap.scaled(
-                        int(self.icon_size), int(self.icon_size), Qt.KeepAspectRatio, Qt.SmoothTransformation
-                    )
+                    if _is_video_path(path):
+                        # 视频不能直接 QPixmap，先给占位 ▶ 缩略图；
+                        # 占位图放到 UI 线程绘制（QPixmap 不适合在工作线程创建），
+                        # 真实首帧由主线程的 VideoThumbnailExtractor 异步补上。
+                        thumb = None
+                    else:
+                        pixmap = QtGui.QPixmap(path)
+                        if pixmap.isNull():
+                            thumb = make_video_placeholder_thumb(int(self.icon_size))
+                        else:
+                            thumb = pixmap.scaled(
+                                int(self.icon_size), int(self.icon_size),
+                                Qt.KeepAspectRatio, Qt.SmoothTransformation
+                            )
                     loaded_screenshots.append((thumb, path, game, ts))
                     
                     # 发送单张图片加载完成信号，让UI线程立即更新
@@ -4408,10 +5558,99 @@ class _INPUT(ctypes.Structure):
                 ("u", _INPUT_UNION)]
 
 
+class OverlayCountdownDialog(QDialog):
+    """全屏覆盖的倒计时对话框，结束后执行 on_finish 回调。"""
+
+    def __init__(self, parent=None, seconds=5, on_finish=None):
+        super().__init__(parent)
+        self._seconds = max(1, int(seconds))
+        self._remaining = self._seconds
+        self._on_finish = on_finish
+        self.setWindowFlags(
+            Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool
+        )
+        self.setAttribute(Qt.WA_TranslucentBackground)
+        self.setAttribute(Qt.WA_ShowWithoutActivating)
+        # 让它覆盖整个屏幕
+        screen = QDesktopWidget().screenGeometry()
+        self.setGeometry(screen)
+
+        self._label = QLabel(str(self._remaining), self)
+        self._label.setAlignment(Qt.AlignCenter)
+        self._label.setStyleSheet(
+            "color: #ffffff; font-size: 260px; font-weight: bold;"
+            " background: rgba(0, 0, 0, 120); border-radius: 24px;"
+        )
+        self._label.setFixedSize(360, 360)
+        self._label.move(
+            (screen.width() - 360) // 2,
+            (screen.height() - 360) // 2,
+        )
+
+        self._timer = QTimer(self)
+        self._timer.setInterval(1000)
+        self._timer.timeout.connect(self._tick)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._remaining = self._seconds
+        self._label.setText(str(self._remaining))
+        self._timer.start()
+
+    def _tick(self):
+        self._remaining -= 1
+        if self._remaining <= 0:
+            self._timer.stop()
+            try:
+                if callable(self._on_finish):
+                    self._on_finish()
+            finally:
+                self.close()
+            return
+        self._label.setText(str(self._remaining))
+
+    def keyPressEvent(self, event):
+        # ESC 取消
+        if event.key() == Qt.Key_Escape:
+            self._timer.stop()
+            self.close()
+
+
+class _ToastOverlay(QDialog):
+    """屏幕左上角悬浮的短提示，1.8s 后自动淡出关闭。"""
+
+    def __init__(self, text, parent=None):
+        super().__init__(parent)
+        self.setWindowFlags(
+            Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool
+        )
+        self.setAttribute(Qt.WA_TranslucentBackground)
+        self.setModal(False)
+        content = QWidget(self)
+        content.setObjectName("_toast")
+        content.setStyleSheet(
+            "QWidget#_toast { background: rgba(30, 30, 30, 230);"
+            " border-radius: 12px; }"
+            "QLabel { color: white; font-size: 16px; padding: 6px 10px; }"
+        )
+        layout = QVBoxLayout(content)
+        layout.setContentsMargins(24, 14, 24, 14)
+        lbl = QLabel(text)
+        lbl.setAlignment(Qt.AlignCenter)
+        lbl.setWordWrap(True)
+        layout.addWidget(lbl)
+        self.resize(content.sizeHint())
+        # 屏幕左上角（留 48px 边距，避开系统时钟等 UI）
+        screen = QDesktopWidget().availableGeometry()
+        self.move(screen.left() + 48, screen.top() + 48)
+        QTimer.singleShot(1800, self.close)
+
+
 class ScreenshotWindow(QDialog):
     def __init__(self, parent=None, initial_game=None):
         super().__init__(parent)
         self.active_dialog = None  # 新增：记录当前弹窗
+        self._video_extractor = None  # 视频首帧提取器（懒加载，主线程）
         self.filter_game_name = initial_game  # 当前筛选的游戏名
         self.setWindowTitle(self.tr("截图浏览"))
         self.setWindowFlags(Qt.FramelessWindowHint)
@@ -5071,6 +6310,302 @@ class ScreenshotWindow(QDialog):
         right_layout = QtWidgets.QVBoxLayout(right_panel)
         right_layout.setContentsMargins(0, 0, 0, 0)
         right_layout.setSpacing(int(10 * self.scale_factor))
+
+        # ---------- Xbox 录屏/截图工具栏（横向拉满一行，独立于 IconMode 网格布局） ----------
+        _sc = self.scale_factor
+        _item_h = int(48 * _sc)
+        _btn_style = f"""
+            QPushButton {{
+                background-color: #3a3a3a;
+                color: #dddddd;
+                border: 1px solid #555555;
+                border-radius: {int(6 * _sc)}px;
+                font-size: {int(14 * _sc)}px;
+                padding: 0 {int(14 * _sc)}px;
+            }}
+            QPushButton:hover {{ background-color: #4a4a4a; color: white; }}
+        """
+
+        xbox_toolbar = QWidget()
+        xbox_toolbar.setFixedHeight(_item_h)
+        xbox_toolbar_layout = QHBoxLayout(xbox_toolbar)
+        xbox_toolbar_layout.setContentsMargins(0, 0, 0, 0)
+        xbox_toolbar_layout.setSpacing(int(8 * _sc))
+
+        xbox_btn_record    = QPushButton(self.tr("● 录制屏幕"))
+        xbox_btn_countdown = QPushButton(self.tr("倒计时 5s 截图"))
+        xbox_btn_now       = QPushButton(self.tr("立即截图"))
+        xbox_btn_settings  = QPushButton(self.tr("截图设置"))
+        for b in (xbox_btn_record, xbox_btn_countdown, xbox_btn_now, xbox_btn_settings):
+            b.setStyleSheet(_btn_style)
+            b.setCursor(Qt.PointingHandCursor)
+            b.setFixedHeight(_item_h)
+            b.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
+            xbox_toolbar_layout.addWidget(b)
+        # 注意：不 addStretch，让四个按钮的 Expanding policy 自动均分工具栏宽度
+        self.xbox_toolbar = xbox_toolbar  # 存给后面筛选时同步宽度/对齐
+        self.xbox_toolbar_buttons = [xbox_btn_record, xbox_btn_countdown, xbox_btn_now, xbox_btn_settings]
+        right_layout.addWidget(xbox_toolbar, alignment=Qt.AlignRight)
+
+        # —— 按钮动作 ——
+        def _current_game_name():
+            try:
+                txt = self.game_name_label.text().strip()
+                if txt and txt != self.tr("全部游戏"):
+                    return txt
+            except Exception:
+                pass
+            return ""
+
+        def _open_screenshot_settings():
+            """设置面板：LS+RS 禁用开关 + 打开 Xbox 映射管理。"""
+            game = _current_game_name()
+            dialog = QDialog(self)
+            dialog.setWindowTitle(self.tr("截图设置"))
+            dialog.setWindowFlags(Qt.FramelessWindowHint | Qt.Popup)
+            dialog.setStyleSheet(f"""
+                QDialog {{
+                    background-color: rgba(46, 46, 46, 0.98);
+                    border-radius: {int(10 * _sc)}px;
+                    border: 1px solid #555555;
+                }}
+                QLabel {{ color: #dddddd; font-size: {int(14 * _sc)}px; }}
+                QPushButton {{
+                    background-color: #3a3a3a; color: #dddddd;
+                    border: 1px solid #555555;
+                    border-radius: {int(6 * _sc)}px;
+                    font-size: {int(14 * _sc)}px;
+                    padding: {int(8 * _sc)}px {int(16 * _sc)}px;
+                }}
+                QPushButton:hover {{ background-color: #4a4a4a; color: white; }}
+            """)
+            layout = QVBoxLayout(dialog)
+            layout.setContentsMargins(int(18 * _sc), int(18 * _sc),
+                                     int(18 * _sc), int(18 * _sc))
+            layout.setSpacing(int(10 * _sc))
+
+            header = QLabel(self.tr("截图/录屏快捷键设置"))
+            header.setStyleSheet(f"font-size: {int(16 * _sc)}px; font-weight: bold; color: white;")
+            layout.addWidget(header)
+
+            tip = QLabel(self.tr(
+                "LS+RS 组合键：触发 Xbox Win+Alt+PrtScrn 截图\n"
+                "截图不复制文件，仅记录路径映射（节省磁盘空间）。\n"
+                "如果某个游戏自身占用 LS+RS，可在这里单独禁用。"
+            ))
+            tip.setWordWrap(True)
+            layout.addWidget(tip)
+
+            if game:
+                chk_lsrs = QPushButton()
+                def _refresh_chk():
+                    disabled_list = settings.get("disabled_ls_rs_games", [])
+                    if game in disabled_list:
+                        chk_lsrs.setText(self.tr("✔  LS+RS 已禁用（当前游戏：%1）").replace('%1', game))
+                    else:
+                        chk_lsrs.setText(self.tr("✘  LS+RS 已启用（当前游戏：%1）").replace('%1', game))
+                def _toggle_chk():
+                    disabled_list = settings.get("disabled_ls_rs_games", [])
+                    if game in disabled_list:
+                        disabled_list.remove(game)
+                        settings["disabled_ls_rs_games"] = disabled_list
+                    else:
+                        disabled_list.append(game)
+                        settings["disabled_ls_rs_games"] = disabled_list
+                    try:
+                        with open(settings_path, "w", encoding="utf-8") as f:
+                            json.dump(settings, f, indent=4, ensure_ascii=False)
+                    except Exception:
+                        pass
+                    _refresh_chk()
+                chk_lsrs.clicked.connect(_toggle_chk)
+                _refresh_chk()
+                layout.addWidget(chk_lsrs)
+
+            # —— 显示当前游戏绑定的 Xbox 前缀 ——
+            mappings = settings.get("xbox_name_mappings") or {}
+            xbox_prefixes_for_game = sorted({
+                xbox for xbox, sim in mappings.items() if sim == game
+            })
+            bind_hint = QLabel()
+            if xbox_prefixes_for_game:
+                bind_hint.setText(self.tr(
+                    "当前游戏已绑定 Xbox 前缀：\n  %1"
+                ).replace('%1', "、".join(xbox_prefixes_for_game)))
+                bind_hint.setStyleSheet("color: #aaffaa;")
+            else:
+                bind_hint.setText(self.tr(
+                    "当前游戏还没绑定 Xbox 前缀。\n"
+                    "在游戏中按 LS+RS / Win+Alt+PrtScrn 触发一次截图，\n"
+                    "Simplenite 会自动登记：Xbox文件名前缀 → %1"
+                ).replace('%1', game))
+                bind_hint.setStyleSheet("color: #ffcc88;")
+            bind_hint.setWordWrap(True)
+            layout.addWidget(bind_hint)
+
+            btn_close = QPushButton(self.tr("关闭"))
+            btn_close.clicked.connect(dialog.accept)
+            layout.addWidget(btn_close)
+
+            # —— 手柄/键盘支持 ——
+            dialog._nav_buttons = []
+            if game:
+                dialog._nav_buttons.append(chk_lsrs)
+            dialog._nav_buttons.append(btn_close)
+            dialog._cur = 0
+
+            def _refresh_dialog_highlight():
+                _active = f"""
+                    QPushButton {{
+                        background-color: #4a4a4a; color: #93ffff;
+                        border: {int(2 * _sc)}px solid #93ffff;
+                        border-radius: {int(6 * _sc)}px;
+                        font-size: {int(14 * _sc)}px;
+                        padding: {int(8 * _sc)}px {int(16 * _sc)}px;
+                    }}
+                """
+                _idle = f"""
+                    QPushButton {{
+                        background-color: #3a3a3a; color: #dddddd;
+                        border: 1px solid #555555;
+                        border-radius: {int(6 * _sc)}px;
+                        font-size: {int(14 * _sc)}px;
+                        padding: {int(8 * _sc)}px {int(16 * _sc)}px;
+                    }}
+                    QPushButton:hover {{ background-color: #4a4a4a; color: white; }}
+                """
+                for i, b in enumerate(dialog._nav_buttons):
+                    b.setStyleSheet(_active if i == dialog._cur else _idle)
+
+            def dialog_handle_gamepad_input(action):
+                n = len(dialog._nav_buttons)
+                if n == 0:
+                    if action in ('A', 'B', 'START'):
+                        dialog.accept()
+                    return
+                if action in ('UP', 'LEFT'):
+                    dialog._cur = (dialog._cur - 1) % n
+                    _refresh_dialog_highlight()
+                elif action in ('DOWN', 'RIGHT'):
+                    dialog._cur = (dialog._cur + 1) % n
+                    _refresh_dialog_highlight()
+                elif action in ('A',):
+                    dialog._nav_buttons[dialog._cur].click()
+                elif action in ('B', 'START'):
+                    dialog.accept()
+
+            dialog.handle_gamepad_input = dialog_handle_gamepad_input
+
+            def dialog_keyPressEvent(event):
+                n = len(dialog._nav_buttons)
+                if event.key() in (Qt.Key_Up, Qt.Key_W):
+                    if n:
+                        dialog._cur = (dialog._cur - 1) % n
+                        _refresh_dialog_highlight()
+                elif event.key() in (Qt.Key_Down, Qt.Key_S):
+                    if n:
+                        dialog._cur = (dialog._cur + 1) % n
+                        _refresh_dialog_highlight()
+                elif event.key() in (Qt.Key_Return, Qt.Key_Enter, Qt.Key_Space):
+                    if n:
+                        dialog._nav_buttons[dialog._cur].click()
+                elif event.key() in (Qt.Key_Escape, Qt.Key_Backspace):
+                    dialog.accept()
+
+            dialog.keyPressEvent = dialog_keyPressEvent
+            _refresh_dialog_highlight()
+
+            dialog.adjustSize()  # 先让 Qt 计算好 size，后面才能 clamp 边界
+            _scr = QDesktopWidget().availableGeometry()
+            _btn_global = xbox_btn_settings.mapToGlobal(
+                xbox_btn_settings.rect().bottomLeft() - QPoint(0, 0)
+            )
+            _dw = dialog.width()
+            _dh = dialog.height()
+            _x = _btn_global.x()
+            _y = _btn_global.y() + 4
+            # 右边界夹紧
+            if _x + _dw > _scr.right():
+                _x = _scr.right() - _dw - 8
+            # 左边界夹紧
+            if _x < _scr.left():
+                _x = _scr.left() + 8
+            # 下边界夹紧（尽量让弹窗显示在按钮下方，不够就翻到按钮上方）
+            if _y + _dh > _scr.bottom():
+                _y = _btn_global.y() - _dh - 4
+                if _y < _scr.top():
+                    _y = _scr.top() + 8
+            dialog.move(max(_scr.left() + 4, _x), max(_scr.top() + 4, _y))
+            # 让父窗口能把手柄输入转发给这个弹窗（via self.active_dialog）
+            self.active_dialog = dialog
+            dialog.finished.connect(lambda *_: setattr(self, 'active_dialog', None))
+            dialog.exec_()
+
+        def _return_to_game_and(callback, delay_ms=400):
+            """先把 Simplenite 自己关掉，让游戏窗口回到前台，然后在 delay_ms 后执行 callback。
+
+            这样录屏/截图/倒计时弹窗都在游戏前台完成，不会被 Simplenite 盖着。
+            """
+            parent_win = self.parent()
+            # 1. 找出当前游戏的 exe path（供 restore_window 用）
+            game_path = None
+            game_name = ""
+            try:
+                game_name = (getattr(self, 'filter_game_name', None) or "").strip()
+                if not game_name:
+                    game_name = self.game_name_label.text().strip()
+            except Exception:
+                pass
+            if game_name:
+                for app in valid_apps:
+                    if app.get("name") == game_name and app.get("path"):
+                        game_path = app["path"]
+                        break
+
+            # 2. 关 ScreenshotWindow
+            try:
+                self.hide()
+            except Exception:
+                pass
+
+            # 3. 关 GameSelector（淡出 + 隐藏）
+            try:
+                if parent_win is not None and hasattr(parent_win, 'hide_window'):
+                    parent_win.hide_window()
+            except Exception:
+                pass
+
+            # 4. 把游戏拉到前台（用 restore_window，SetForegroundWindow）
+            try:
+                if game_path and parent_win is not None and hasattr(parent_win, 'restore_window'):
+                    parent_win.restore_window(game_path)
+            except Exception:
+                pass
+
+            # 5. 等窗口切换完成，再触发 Xbox 功能（把解析到的 game_path 传给回调，
+            #    回调里会先确认游戏在前台，避免录/截到别的软件）
+            QTimer.singleShot(delay_ms, lambda: callback(game_path))
+
+        def _do_xbox_record(gp):
+            result = trigger_xbox_record(gp)
+            if result is None:
+                self._show_toast_overlay(self.tr("未检测到游戏在前台，已取消录制"))
+            else:
+                self._show_toast_overlay(self.tr("已触发 Xbox 录制（Win+Alt+R）"))
+        xbox_btn_record.clicked.connect(lambda: _return_to_game_and(_do_xbox_record))
+        xbox_btn_countdown.clicked.connect(lambda: _return_to_game_and(
+            lambda gp: OverlayCountdownDialog(None, seconds=5,
+                                              on_finish=lambda: trigger_xbox_screenshot(gp)).show()
+        ))
+        def _do_xbox_screenshot(gp):
+            result = trigger_xbox_screenshot(gp)
+            if result is None:
+                self._show_toast_overlay(self.tr("未检测到游戏在前台，已取消截图"))
+            else:
+                self._show_toast_overlay(self.tr("已触发 Xbox 截图（Win+Alt+PrtScrn）"))
+        xbox_btn_now.clicked.connect(lambda: _return_to_game_and(_do_xbox_screenshot))
+        xbox_btn_settings.clicked.connect(_open_screenshot_settings)
+
         # 不在此处设置对齐，改为保存布局供后续动态调整
         right_layout.addWidget(self.listWidget)
         self.right_panel = right_panel
@@ -5124,10 +6659,13 @@ class ScreenshotWindow(QDialog):
         self.listWidget.installEventFilter(self)
         self.batch_mode = False
 
-        # 添加手柄输入相关属性
+        # 添加手柄输入相关属性（统一空间焦点系统）
+        # _focus_mode: 'left' | 'toolbar' | 'grid'
+        # 三个区域的焦点索引各自保留：current_button_index / current_toolbar_index / current_index
+        self._focus_mode = 'grid'
         self.current_index = 0
-        self.current_button_index = 0  # 当前焦点按钮索引
-        self.in_left_panel = False     # 是否在左侧按钮区域
+        self.current_button_index = 0  # 左面板双列扁平索引
+        self.current_toolbar_index = 0 # Xbox 工具栏 0-3
         self.left_panel_buttons = [] # 用于存储左侧按钮
         self.disable_left_panel_switch = False
         self.last_input_time = 0
@@ -5151,6 +6689,14 @@ class ScreenshotWindow(QDialog):
             "open_folder": on_open_folder_clicked,
             "remove": on_remove_clicked,
         }
+
+    def _show_toast_overlay(self, text):
+        """弹出一个短暂的提示气泡（顶层窗口，不受 parent hide 影响）。"""
+        try:
+            toast = _ToastOverlay(text, None)
+            toast.show()
+        except Exception as e:
+            print(f"toast 显示失败: {e}")
 
     def run_game_action(self, game_name, action_key):
         """在隐藏的详情窗口中执行指定左侧面板按钮动作（无需显示整个详情页）。"""
@@ -5203,6 +6749,10 @@ class ScreenshotWindow(QDialog):
             self.icon_size = int(256 * self.scale_factor * 1.75)
             if hasattr(self, 'right_layout'):
                 self.right_layout.setAlignment(self.listWidget, Qt.AlignRight)
+            if hasattr(self, 'xbox_toolbar'):
+                self.xbox_toolbar.setFixedWidth(int(950 * self.scale_factor))
+                if hasattr(self, 'right_layout'):
+                    self.right_layout.setAlignment(self.xbox_toolbar, Qt.AlignRight)
         else:
             self.current_screenshots = list(self.all_screenshots)
             # 隐藏左侧面板并将其最大宽度设为0，避免残留占位
@@ -5212,6 +6762,10 @@ class ScreenshotWindow(QDialog):
             self.icon_size = 256 * self.scale_factor
             if hasattr(self, 'right_layout'):
                 self.right_layout.setAlignment(self.listWidget, Qt.AlignHCenter)
+            if hasattr(self, 'xbox_toolbar'):
+                self.xbox_toolbar.setFixedWidth(int(1630 * self.scale_factor))
+                if hasattr(self, 'right_layout'):
+                    self.right_layout.setAlignment(self.xbox_toolbar, Qt.AlignHCenter)
             self.has_load_more_button = False
 
         self.listWidget.setIconSize(QSize(int(self.icon_size), int(self.icon_size)))
@@ -5295,33 +6849,28 @@ class ScreenshotWindow(QDialog):
         self.listWidget.viewport().installEventFilter(self)
 
     def update_highlight(self):
-        """更新高亮状态"""
+        """更新截图网格高亮状态。仅当焦点在 grid 模式时才高亮截图；
+        left / toolbar 模式下清除所有截图背景和 info_label 文字。"""
         self.buttons = [self.listWidget.item(i) for i in range(self.listWidget.count())]
-        info_text = ""
         if self.buttons:
+            # 无论焦点在哪都先清掉所有高亮，再只在 grid 模式下重新画一个
+            for item in self.buttons:
+                item.setBackground(QColor("transparent"))
+        info_text = ""
+        if self._focus_mode == 'grid' and self.buttons:
             self.current_index = max(0, min(self.current_index, len(self.buttons) - 1))
-            if not self.in_left_panel:
-                self.listWidget.setCurrentItem(self.buttons[self.current_index])
-                self.listWidget.scrollToItem(self.buttons[self.current_index])
-                for i, item in enumerate(self.buttons):
-                    if i == self.current_index:
-                        item.setBackground(QColor("#93ffff"))
-                        # 显示信息
-                        img_path = item.data(Qt.UserRole)
-                        # 查找截图元数据并获取索引
-                        allidx = len(self.current_screenshots)
-                        for idx, (path, game, ts) in enumerate(self.current_screenshots):
-                            if path == img_path:
-                                timestamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts))
-                                info_text = f"{game} / {timestamp}  （{idx + 1}/{allidx}）"
-                                print(info_text)
-                                break
-                    else:
-                        item.setBackground(QColor("transparent"))
-            else:
-                for item in self.buttons:
-                    item.setBackground(QColor("transparent"))
-                info_text = ""
+            self.listWidget.setCurrentItem(self.buttons[self.current_index])
+            self.listWidget.scrollToItem(self.buttons[self.current_index])
+            for i, item in enumerate(self.buttons):
+                if i == self.current_index:
+                    item.setBackground(QColor("#93ffff"))
+                    img_path = item.data(Qt.UserRole)
+                    allidx = len(self.current_screenshots)
+                    for idx, (path, game, ts) in enumerate(self.current_screenshots):
+                        if path == img_path:
+                            timestamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts))
+                            info_text = f"{game} / {timestamp}  （{idx + 1}/{allidx}）"
+                            break
         self.info_label.setText(info_text)
         
     def eventFilter(self, source, event):
@@ -5407,10 +6956,62 @@ class ScreenshotWindow(QDialog):
         if index < len(self.image_items):
             thumb, path, game, ts = screenshot_data
             item = self.image_items[index]
+            is_video = _is_video_path(path)
+            # 图片和视频都要记录路径：大图预览、右键定位、删除都依赖它
+            item.setData(Qt.UserRole, path)
+            if is_video:
+                # 视频项：占位/首帧都叠加 ▶ 角标
+                if thumb is None:
+                    thumb = make_video_placeholder_thumb(int(self.icon_size))
+                thumb = draw_play_overlay(thumb)
+                item.setData(Qt.UserRole + 1, True)  # 标记为视频
+            else:
+                item.setData(Qt.UserRole + 1, False)
             icon = QtGui.QIcon(thumb)
             item.setIcon(icon)
             item.setText("")
-            item.setData(Qt.UserRole, path)
+            if is_video:
+                # 必须在占位图标设置之后再触发：缓存命中时 thumbnail_ready
+                # 是同步发出的，先触发会被下面的占位图标覆盖掉。
+                self._trigger_video_thumb(path)
+
+    def _ensure_video_extractor(self):
+        if self._video_extractor is None:
+            self._video_extractor = VideoThumbnailExtractor()
+            self._video_extractor.thumbnail_ready.connect(self._on_video_thumb_ready)
+            self._video_extractor.extract_failed.connect(self._on_video_thumb_failed)
+        return self._video_extractor
+
+    def _trigger_video_thumb(self, path):
+        """触发该视频的首帧缩略图提取（带缓存，主线程异步）。"""
+        if not VIDEO_SUPPORT or not _is_video_path(path):
+            return
+        try:
+            self._ensure_video_extractor().extract(path)
+        except Exception as e:
+            print(f"触发视频缩略图提取失败 {path}: {e}")
+
+    def _update_video_item_icon(self, path, thumb):
+        """按路径找到对应 list item 并更新其图标（视频首帧替换占位图）。"""
+        try:
+            if not hasattr(self, "image_items"):
+                return
+            overlay = draw_play_overlay(thumb)
+            # 扫当前已渲染的 item，匹配路径
+            for i in range(self.listWidget.count()):
+                it = self.listWidget.item(i)
+                if it and it.data(Qt.UserRole) == path:
+                    it.setIcon(QtGui.QIcon(overlay))
+                    break
+        except Exception as e:
+            print(f"更新视频缩略图失败: {e}")
+
+    def _on_video_thumb_ready(self, path, thumb):
+        self._update_video_item_icon(path, thumb)
+
+    def _on_video_thumb_failed(self, path):
+        # 提取失败保留占位 ▶ 图，不影响点击播放
+        pass
     
     def get_row_count(self):
         """获取每行的缩略图数量"""
@@ -5420,7 +7021,7 @@ class ScreenshotWindow(QDialog):
             return 6
     def move_selection(self, offset):
         """移动选择的截图或左侧按钮"""
-        if self.in_left_panel:
+        if self._focus_mode == 'left':
             # 左侧按钮区域上下移动；隐藏按钮（如未设置存档路径时的 恢复/查看 存档）被跳过
             step = 1 if offset > 0 else -1
             self.current_button_index = self._find_visible_button_index(self.current_button_index, step)
@@ -5459,10 +7060,17 @@ class ScreenshotWindow(QDialog):
             self.confirm_dialog.handle_gamepad_input(action)
             return
         # 新增：如果有弹窗，转发给弹窗（这个应该是不必要的，不过放着无妨）
-        if hasattr(self, "active_dialog") and self.active_dialog is not None:
-            if hasattr(self.active_dialog, "handle_gamepad_input"):
-                self.active_dialog.handle_gamepad_input(action)
-            return
+        if getattr(self, "active_dialog", None) is not None:
+            try:
+                if hasattr(self.active_dialog, "handle_gamepad_input"):
+                    self.active_dialog.handle_gamepad_input(action)
+                    return
+            except RuntimeError:
+                # 弹窗的 C++ 对象已销毁但 Python 引用还没清掉：
+                # 清掉脏引用并继续按本窗口处理，避免输入被整段吞掉。
+                self.active_dialog = None
+            except Exception:
+                pass
         # 全屏预览等原有逻辑...
         if hasattr(self, 'is_fullscreen_preview') and self.is_fullscreen_preview:
             if getattr(self, "has_load_more_button", False):
@@ -5499,91 +7107,180 @@ class ScreenshotWindow(QDialog):
                 self.is_fullscreen_preview = None  # 清除引用
                 return
 
-        # 新增：左侧按钮区域手柄操作
-        if self.in_left_panel:
-            if action in ('UP',):
-                if self.current_button_index == 0:
-                    return  # 如果在第一行的第一个按钮，不能上移
-                # 向上按行：index 1 -> 0；其余 -> 当前前2位置的可见按钮（若中间隐藏则跳过上一行）
-                if self.current_button_index == 1:
-                    self.current_button_index = self._find_visible_button_index(self.current_button_index, -1)
-                else:
-                    # -2 方向：先从 current-1 往前找 2 个可见（等价于逐步向上跳 2 步，每步跳过隐藏）
-                    tmp = self._find_visible_button_index(self.current_button_index, -1)
-                    self.current_button_index = self._find_visible_button_index(tmp, -1)
-                self.update_left_panel_button_styles()
-            elif action in ('DOWN',):
-                if self.current_button_index == 0:
-                    self.current_button_index = self._find_visible_button_index(self.current_button_index, 1)
-                else:
-                    # +2 方向：先从 current 往后找 2 个可见
-                    tmp = self._find_visible_button_index(self.current_button_index, 1)
-                    nxt = self._find_visible_button_index(tmp, 1)
-                    # 如果再往下没有可见按钮了，视为到末尾
-                    if nxt == tmp or nxt <= self.current_button_index:
-                        # 兜底：如果 current 已在最后一个可见按钮，停止下移
-                        pass
-                    else:
-                        self.current_button_index = nxt
-                self.update_left_panel_button_styles()
-            elif action in ('A',):
-                # 在点击前再次确保 index 没有落在隐藏按钮上（被外部中途 hide/show 时的兜底）
-                self._ensure_visible_button_index()
-                self.left_panel_buttons[self.current_button_index].click()
-                self.ignore_input_until = _get_ticks() + 350   
-            elif action in ('LEFT',):
-                if self.current_button_index == 0:
-                    return
-                # 偶数索引（左列）向左侧相邻列：移到前一个可见按钮；隐藏按钮跳过
-                if self.current_button_index % 2 == 0:
-                    self.current_button_index = self._find_visible_button_index(self.current_button_index, -1)
-                    self.update_left_panel_button_styles()
-            elif action in ('RIGHT',):
-                if (self.current_button_index + 1) % 2 == 0:
-                    # 右列向右：移到后一个可见按钮；隐藏按钮跳过
-                    self.current_button_index = self._find_visible_button_index(self.current_button_index, 1)
-                    self.update_left_panel_button_styles()
-                else:
-                    # 切换到截图框区域
-                    self.in_left_panel = False
-                    self.update_left_panel_button_styles()
-                    self.update_highlight()
-            elif action in ('B',):
-                self.safe_close()
-            self.last_input_time = current_time
-            return
+        # —— 统一空间导航系统 ——
+        # 三个焦点功能区：'left'（左面板按钮）/ 'toolbar'（Xbox 顶部工具栏）/ 'grid'（截图网格）
+        # 所有方向键按空间就近决策，跨区跳转直接改 _focus_mode
 
-        # 截图框区域手柄操作
-        if not self.in_left_panel:
-            if action == 'A':
+        if self._focus_mode == 'left' and not self.left_panel_buttons:
+            self._focus_mode = 'grid'  # 左面板空则落到 grid
+
+        mode = self._focus_mode
+
+        if action in ('A',):
+            if mode == 'toolbar':
+                tb = getattr(self, 'xbox_toolbar_buttons', [])
+                if tb and 0 <= self.current_toolbar_index < len(tb):
+                    tb[self.current_toolbar_index].click()
+                    self.ignore_input_until = _get_ticks() + 350
+            elif mode == 'left':
+                self._ensure_visible_button_index()
+                if 0 <= self.current_button_index < len(self.left_panel_buttons):
+                    self.left_panel_buttons[self.current_button_index].click()
+                    self.ignore_input_until = _get_ticks() + 350
+            elif mode == 'grid':
                 self.start_fullscreen_preview()
-            elif action == 'X':
+
+        elif action in ('B',):
+            self.safe_close()
+
+        elif action in ('X',):
+            if mode == 'grid':
                 self.start_filter_mode()
-            elif action == 'Y':
+
+        elif action in ('Y',):
+            if mode == 'grid':
                 self.delete_selected_items()
-            elif action == 'B':
-                self.safe_close()
-            elif action == 'UP':
-                self.move_selection(-self.get_row_count())
-            elif action == 'DOWN':
-                self.move_selection(self.get_row_count())
-            elif action == 'LEFT':
-                if self.current_index % 2 == 0 and self.disable_left_panel_switch == False:
-                    self.in_left_panel = True
+
+        elif action in ('LEFT',):
+            if mode == 'toolbar':
+                if self.current_toolbar_index == 0:
+                    # 工具栏最左 → 跳到左面板（就近）
+                    self._focus_mode = 'left'
+                    self.update_toolbar_button_highlight()
                     self.update_left_panel_button_styles()
                     self.update_highlight()
+                else:
+                    self.current_toolbar_index -= 1
+                    self.update_toolbar_button_highlight()
+
+            elif mode == 'left':
+                cur_btn = self.left_panel_buttons[self.current_button_index]
+                row, col = self._rowcol_of(cur_btn)
+                row_len = len(self._left_panel_rows[row]) if row is not None else 1
+                if col is None or col <= 0:
+                    pass  # 已在该行最左
+                else:
+                    target = self._find_button_at(row, col - 1)
+                    if target:
+                        self.current_button_index = self._flat_index_of(target)
+                        self.update_left_panel_button_styles()
+
+            elif mode == 'grid':
+                row_count = self.get_row_count()
+                col = self.current_index % row_count
+                if col == 0:
+                    # 最左列：跳到左面板对应行
+                    total = len(self.left_panel_buttons)
+                    if total > 0 and not self.disable_left_panel_switch:
+                        self._focus_mode = 'left'
+                        self.update_left_panel_button_styles()
+                        self.update_toolbar_button_highlight()
+                        self.update_highlight()
+                    else:
+                        self.current_index = max(0, self.current_index - 1)
+                        self.update_highlight()
                 else:
                     self.current_index = max(0, self.current_index - 1)
                     self.update_highlight()
-            elif action == 'RIGHT':
-                if self.current_index % 2 != 0 and self.disable_left_panel_switch == False:
-                    return
+
+        elif action in ('RIGHT',):
+            if mode == 'toolbar':
+                total_tb = len(getattr(self, 'xbox_toolbar_buttons', []))
+                if total_tb > 0:
+                    if self.current_toolbar_index < total_tb - 1:
+                        self.current_toolbar_index += 1
+                        self.update_toolbar_button_highlight()
+                    # 最后一个按钮 RIGHT：无操作（用户不要 wrap 也不要跨区）
+
+            elif mode == 'left':
+                cur_btn = self.left_panel_buttons[self.current_button_index]
+                row, col = self._rowcol_of(cur_btn)
+                row_len = len(self._left_panel_rows[row]) if row is not None else 1
+                went_right_in_row = False
+                if col is not None and col < row_len - 1:
+                    target = self._find_button_at(row, col + 1)
+                    if target:
+                        self.current_button_index = self._flat_index_of(target)
+                        self.update_left_panel_button_styles()
+                        went_right_in_row = True
+                if not went_right_in_row:
+                    # 已在该行最右（含独占行 row_len==1、或同行右侧按钮被隐藏）→ 跳到 Xbox 工具栏
+                    self._focus_mode = 'toolbar'
+                    self.current_toolbar_index = 0
+                    self.update_left_panel_button_styles()
+                    self.update_toolbar_button_highlight()
+                    self.update_highlight()
+
+            elif mode == 'grid':
+                row_count = self.get_row_count()
+                col = self.current_index % row_count
+                if col == row_count - 1 and not self.disable_left_panel_switch:
+                    # 最右列：不动（grid 内部 wrap 已经足够）
+                    pass
                 else:
                     self.current_index = min(len(self.buttons) - 1, self.current_index + 1)
                     self.update_highlight()
-            elif action == 'START':
-                self.safe_close()
-            self.last_input_time = current_time
+
+        elif action in ('UP',):
+            if mode == 'toolbar':
+                if self.current_toolbar_index == 0:
+                    # 工具栏最左 UP → 左面板
+                    self._focus_mode = 'left'
+                    self.update_toolbar_button_highlight()
+                    self.update_left_panel_button_styles()
+                    self.update_highlight()
+                else:
+                    self.current_toolbar_index -= 1
+                    self.update_toolbar_button_highlight()
+
+            elif mode == 'left':
+                cur_btn = self.left_panel_buttons[self.current_button_index]
+                row, col = self._rowcol_of(cur_btn)
+                target = self._find_next_visible_row_button(row, col, direction=-1)
+                if target:
+                    self.current_button_index = self._flat_index_of(target)
+                    self.update_left_panel_button_styles()
+
+            elif mode == 'grid':
+                row_count = self.get_row_count()
+                col = self.current_index % row_count
+                if self.current_index < row_count:
+                    # 第一行：跳到 Xbox 工具栏
+                    self._focus_mode = 'toolbar'
+                    self.current_toolbar_index = col % max(1, len(getattr(self, 'xbox_toolbar_buttons', [])))
+                    self.update_highlight()
+                    self.update_toolbar_button_highlight()
+                    self.update_left_panel_button_styles()
+                else:
+                    self.current_index = max(0, self.current_index - row_count)
+                    self.update_highlight()
+
+        elif action in ('DOWN',):
+            if mode == 'toolbar':
+                # 工具栏 DOWN → 截图框（跨区）
+                self._focus_mode = 'grid'
+                self.current_index = 0
+                self.update_toolbar_button_highlight()
+                self.update_highlight()
+                self.update_left_panel_button_styles()
+
+            elif mode == 'left':
+                cur_btn = self.left_panel_buttons[self.current_button_index]
+                row, col = self._rowcol_of(cur_btn)
+                target = self._find_next_visible_row_button(row, col, direction=1)
+                if target:
+                    self.current_button_index = self._flat_index_of(target)
+                    self.update_left_panel_button_styles()
+
+            elif mode == 'grid':
+                row_count = self.get_row_count()
+                self.current_index = min(len(self.buttons) - 1, self.current_index + row_count)
+                self.update_highlight()
+
+        elif action in ('START',):
+            self.safe_close()
+
+        self.last_input_time = current_time
 
     def handle_info_bar_link(self, link):
         if getattr(self, "has_load_more_button", False):
@@ -5645,11 +7342,90 @@ class ScreenshotWindow(QDialog):
             pass
 
     def init_left_panel_buttons(self):
-        # 初始化左侧面板按钮
-        self.left_panel_buttons = []  # 存储按钮引用
-        for i, btn in enumerate(self.left_panel.findChildren(QPushButton)):
-            self.left_panel_buttons.append(btn)
+        # 按真实布局行结构初始化（第 0 行 1 个，之后每行 2 个）
+        self._left_panel_rows = [
+            [self.btn_sync_toolx],                          # row 0: 独占
+            [self.btn_backup_restore, self.btn_view_backup_list],  # row 1
+            [self.btn_mapping, self.btn_freeze],           # row 2
+            [self.btn_custom_proc, self.btn_tools],        # row 3
+        ]
+        # row 4 / 5：封面/重命名、打开文件夹/移除 —— 这些按钮是局部变量，直接从 left_panel 子控件里按
+        # 位置抓（在 init 调用时它们已经被 addWidget 到 left_panel 里了）
+        _all = self.left_panel.findChildren(QPushButton)
+        # 前 1+2+2+2 = 7 个是上面四行，剩下两个 row：
+        if len(_all) >= 9:
+            self._left_panel_rows.append([_all[7], _all[8]])
+        if len(_all) >= 11:
+            self._left_panel_rows.append([_all[9], _all[10]])
+
+        # 给每个按钮打行/列标记，方便方向键导航
+        for _ri, _row in enumerate(self._left_panel_rows):
+            for _ci, _btn in enumerate(_row):
+                _btn._lp_row = _ri
+                _btn._lp_col = _ci
+
+        # 扁平列表（跳过隐藏按钮），供外部索引访问
+        self.left_panel_buttons = []
+        for _row in self._left_panel_rows:
+            for _btn in _row:
+                self.left_panel_buttons.append(_btn)
         self.update_left_panel_button_styles()
+
+    def _rowcol_of(self, btn):
+        """返回按钮的 (row, col)；若 btn 无标记则退回扁平索引推断"""
+        r = getattr(btn, '_lp_row', None)
+        c = getattr(btn, '_lp_col', None)
+        if r is not None and c is not None:
+            return (r, c)
+        try:
+            idx = self.left_panel_buttons.index(btn)
+        except ValueError:
+            return (0, 0)
+        # 回退推断：row 0 = 1 个；row 1+ = 每 2 个
+        if idx == 0:
+            return (0, 0)
+        return (1 + (idx - 1) // 2, (idx - 1) % 2)
+
+    def _find_button_at(self, row, col):
+        """按 (row, col) 找按钮；找不到返回 None。若 col 隐藏则同行向右、再向左找可见按钮。"""
+        if row < 0 or row >= len(self._left_panel_rows):
+            return None
+        row_btns = self._left_panel_rows[row]
+        n = len(row_btns)
+        if n == 0:
+            return None
+        if col < 0:
+            col = 0
+        if col >= n:
+            col = n - 1
+        # 优先 col 本身
+        if row_btns[col].isVisible():
+            return row_btns[col]
+        # col 隐藏 → 向右找
+        for c in range(col + 1, n):
+            if row_btns[c].isVisible():
+                return row_btns[c]
+        # 再向左找
+        for c in range(col - 1, -1, -1):
+            if row_btns[c].isVisible():
+                return row_btns[c]
+        return None
+
+    def _find_next_visible_row_button(self, start_row, col_hint, direction=1):
+        """从 start_row 出发（不含），沿 direction 逐行找可见按钮；col_hint 优先匹配。找不到返回 None。"""
+        r = start_row + direction
+        while 0 <= r < len(self._left_panel_rows):
+            btn = self._find_button_at(r, col_hint if col_hint is not None else 0)
+            if btn is not None:
+                return btn
+            r += direction
+        return None
+
+    def _flat_index_of(self, btn):
+        try:
+            return self.left_panel_buttons.index(btn)
+        except ValueError:
+            return -1
 
     def _find_visible_button_index(self, start, step):
         """从 start 出发，按 step(±1) 方向循环查找下一个可见的 left_panel_button 索引。
@@ -5700,7 +7476,7 @@ class ScreenshotWindow(QDialog):
         self._ensure_visible_button_index()
         # 更新左侧面板按钮样式
         for i, button in enumerate(self.left_panel_buttons):
-            if i == self.current_button_index and self.in_left_panel:
+            if i == self.current_button_index and self._focus_mode == 'left':
                 button.setStyleSheet(f"""
                     QPushButton {{
                         background-color: #444444;
@@ -5726,17 +7502,159 @@ class ScreenshotWindow(QDialog):
                     }}
                 """)
 
+    def update_toolbar_button_highlight(self):
+        """更新顶部 Xbox 工具栏按钮的手柄焦点高亮"""
+        _sc = self.scale_factor
+        _active_style = f"""
+            QPushButton {{
+                background-color: #3a3a3a;
+                color: white;
+                padding: 0 {int(14 * _sc)}px;
+                border: {int(2 * _sc)}px solid #93ffff;
+                border-radius: 6px;
+            }}
+            QPushButton:hover {{ background-color: #4a4a4a; }}
+        """
+        _idle_style = f"""
+            QPushButton {{
+                background-color: #3a3a3a;
+                color: white;
+                padding: 0 {int(14 * _sc)}px;
+                border: {int(1 * _sc)}px solid #555;
+                border-radius: 6px;
+            }}
+            QPushButton:hover {{ background-color: #4a4a4a; color: white; }}
+        """
+        for i, btn in enumerate(getattr(self, 'xbox_toolbar_buttons', [])):
+            btn.setStyleSheet(_active_style if (self._focus_mode == 'toolbar' and i == self.current_toolbar_index) else _idle_style)
+
+    def play_video(self, path):
+        """打开全屏视频播放器播放指定视频。"""
+        global FSPREVIEWHWND
+        if not path or not os.path.isfile(path):
+            return
+        if not VIDEO_SUPPORT:
+            # 没有 QtMultimedia 时用系统默认播放器兜底
+            try:
+                os.startfile(path)  # noqa
+            except Exception as e:
+                print(f"打开视频失败: {e}")
+            return
+        try:
+            # 记录播放前的活动窗口，关闭播放器时原样还回去，
+            # 避免视频窗口（独立顶层）关闭后前台落到主界面导致按键穿透。
+            try:
+                self._prev_foreground_hwnd = win32gui.GetForegroundWindow()
+            except Exception:
+                self._prev_foreground_hwnd = None
+            player = VideoPlayerDialog(path, parent=None, scale_factor=self.scale_factor)
+            # 独立窗口没有父对象持有它，Python 侧必须保留强引用防止被回收
+            self.video_player = player
+            # 让截图窗口把手柄输入转发给播放器
+            self.active_dialog = player
+            FSPREVIEWHWND = int(player.winId())
+            player.finished.connect(lambda *_, p=player: self._on_video_player_closed(p))
+            # close() 不一定触发 finished，但 destroyed 在 WA_DeleteOnClose 删除时必触发，
+            # 用来兜底重置 active_dialog / FSPREVIEWHWND，避免残留悬空句柄。
+            player.destroyed.connect(lambda *_, p=player: self._on_video_player_closed(p))
+            # 转系统播放器时不要抢回焦点
+            self._skip_focus_restore_once = False
+            player.skip_focus_restore.connect(
+                lambda: setattr(self, '_skip_focus_restore_once', True))
+            player.raise_()
+            player.activateWindow()
+            try:
+                ctypes.windll.user32.SetForegroundWindow(int(player.winId()))
+            except Exception:
+                pass
+        except Exception as e:
+            print(f"启动视频播放器失败: {e}")
+            import traceback
+            traceback.print_exc()
+
+    def _on_video_player_closed(self, player=None):
+        global FSPREVIEWHWND
+        try:
+            # 只处理“当前播放器”的关闭信号；旧播放器迟到的 finished/destroyed
+            # 不能把后来新开的播放器状态清掉。
+            if player is not None and getattr(self, 'active_dialog', None) is not player:
+                return
+        except RuntimeError:
+            return
+        try:
+            self.active_dialog = None
+        except Exception:
+            pass
+        try:
+            self.video_player = None
+        except Exception:
+            pass
+        try:
+            FSPREVIEWHWND = None
+        except Exception:
+            pass
+        skip_restore = bool(getattr(self, '_skip_focus_restore_once', False))
+        self._skip_focus_restore_once = False
+        if skip_restore:
+            # 已转交系统播放器（它自己会抢前台），不做焦点回收
+            return
+        # 独立视频窗口关闭后，把前台窗口/手柄焦点还给截图窗口
+        QTimer.singleShot(60, self._restore_focus_after_video)
+
+    def _restore_focus_after_video(self):
+        """视频播放器关闭后恢复截图窗口的前台窗口与焦点高亮。"""
+        try:
+            # 期间又打开了新播放器的话，不要把焦点抢回来
+            if getattr(self, 'active_dialog', None) is not None:
+                return
+            if not self.isVisible():
+                return
+            hwnd = getattr(self, '_prev_foreground_hwnd', None)
+            self._prev_foreground_hwnd = None
+            try:
+                target = hwnd if hwnd and win32gui.IsWindow(hwnd) else None
+                if not target:
+                    # 原前台窗口已失效时，优先还给主选择窗口，
+                    # gsfocus() 依赖它来放行手柄输入。
+                    gs = globals().get("GSHWND")
+                    target = gs if gs and win32gui.IsWindow(gs) else int(self.winId())
+                ctypes.windll.user32.SetForegroundWindow(target)
+            except Exception:
+                pass
+            # 只调整 Z 序让自己依旧可见，不抢占前台激活状态
+            self.raise_()
+            try:
+                self.listWidget.setFocus()
+            except Exception:
+                pass
+            # 恢复当前焦点模式对应的高亮
+            self.update_highlight()
+            if self._focus_mode == 'left':
+                self.update_left_panel_button_styles()
+            elif self._focus_mode == 'toolbar':
+                self.update_toolbar_button_highlight()
+        except Exception as e:
+            print(f"视频关闭后恢复截图窗口焦点失败: {e}")
+
     def start_fullscreen_preview(self):
-        """显示当前选中图片的全屏预览对话框"""
+        """显示当前选中图片的全屏预览对话框；视频则打开播放器"""
         global FSPREVIEWHWND
         current_item = self.listWidget.currentItem()
         if not current_item:
             return
         path = current_item.data(Qt.UserRole)
+        row = self.listWidget.row(current_item)
+        if not path and 0 <= row < len(self.current_screenshots):
+            # 兜底：列表项还没写入路径时，用行号还原，避免永远显示第一张
+            path = self.current_screenshots[row][0]
+        # —— 视频：走播放器，不走图片预览 ——
+        if path and _is_video_path(path):
+            self.play_video(path)
+            return
         try:
             index = [item[0] for item in self.current_screenshots].index(path)
         except ValueError:
-            index = 0
+            index = row if 0 <= row < len(self.current_screenshots) else 0
         self.preview_index = index
     
         self.is_fullscreen_preview = QtWidgets.QDialog(self, flags=Qt.Dialog)
@@ -5830,8 +7748,23 @@ class ScreenshotWindow(QDialog):
         # 创建图片标签
         label = QtWidgets.QLabel(self.is_fullscreen_preview)
         label.setAlignment(Qt.AlignCenter)
-        label.setStyleSheet("background-color: black;")
-        label.mousePressEvent = close_fullscreen_preview
+        label.setStyleSheet("background-color: black; color: #aaa;")
+        label.setWordWrap(True)
+
+        def _on_preview_click(event):
+            """视频项点击画面直接播放；图片项点击关闭预览。"""
+            try:
+                idx = getattr(self, 'preview_index', -1)
+                if 0 <= idx < len(self.current_screenshots):
+                    p = self.current_screenshots[idx][0]
+                    if _is_video_path(p):
+                        close_fullscreen_preview(None)
+                        QTimer.singleShot(120, lambda: self.play_video(p))
+                        return
+            except Exception:
+                pass
+            close_fullscreen_preview(event)
+        label.mousePressEvent = _on_preview_click
         # 为 label 添加不透明度效果，QLabel 本身没有 "opacity" 属性
         effect = QtWidgets.QGraphicsOpacityEffect(label)
         label.setGraphicsEffect(effect)
@@ -5924,38 +7857,67 @@ class ScreenshotWindow(QDialog):
                 QTimer.singleShot(200, lambda: self.is_fullscreen_preview.load_preview(self.preview_index))
                 return
     
+            if not (0 <= idx < len(self.current_screenshots)):
+                return
             path = self.current_screenshots[idx][0]
-            pix = QtGui.QPixmap(path)
             screen = QtWidgets.QApplication.primaryScreen().size()
-            # 计算90%的尺寸
-            scaled_width = int(screen.width() * 0.95)
-            scaled_height = int(screen.height() * 0.95)
-            scaled = pix.scaled(scaled_width, scaled_height, Qt.KeepAspectRatio, Qt.SmoothTransformation)
-            # 添加淡入淡出动画（针对 QGraphicsOpacityEffect）
-            def animate_image():
-                # 淡出当前图片 — 动画目标为 effect
-                fade_out = QPropertyAnimation(effect, b"opacity")
-                fade_out.setDuration(50)
-                fade_out.setStartValue(1.0)
-                fade_out.setEndValue(0.0)
+            # 最大显示区域：宽高各留 5% 边距
+            scaled_width = max(1, int(screen.width() * 0.95))
+            scaled_height = max(1, int(screen.height() * 0.95))
 
-                def on_fade_out_finished():
-                    # 设置新图片并淡入
-                    label.setPixmap(scaled)
+            if _is_video_path(path):
+                is_video = True
+                # 视频没有静态图：优先用缓存首帧，否则用占位 ▶ 图，
+                # 避免 QPixmap(视频) 得到空 pixmap 导致整屏黑。
+                pix = None
+                try:
+                    cache = _video_thumb_cache_path(path)
+                    if cache and os.path.isfile(cache):
+                        pm = QtGui.QPixmap(cache)
+                        if not pm.isNull():
+                            pix = pm
+                except Exception:
+                    pix = None
+                if pix is None:
+                    pix = make_video_placeholder_thumb(scaled_width)
+                pix = draw_play_overlay(pix)
+            else:
+                is_video = False
+                pix = QtGui.QPixmap(path)
+
+            # 视频首帧分辨率低，允许放大铺满；图片只缩小不放大，避免糊掉
+            if pix.isNull():
+                scaled = pix
+            elif is_video or pix.width() > scaled_width or pix.height() > scaled_height:
+                scaled = pix.scaled(scaled_width, scaled_height,
+                                    Qt.KeepAspectRatio, Qt.SmoothTransformation)
+            else:
+                scaled = pix
+
+            # 连续切换时旧动画可能把 opacity 停在 0，导致新图不可见；
+            # 先停掉旧动画、直接设置 pixmap，再做淡入。
+            for _attr in ("_preview_fade_out", "_preview_fade_in"):
+                _anim = getattr(self, _attr, None)
+                if _anim is not None:
+                    try:
+                        _anim.stop()
+                    except Exception:
+                        pass
+            if scaled.isNull():
+                label.setText(self.tr("图片无法显示"))
+                effect.setOpacity(1.0)
+            else:
+                label.setPixmap(scaled)
+                try:
                     fade_in = QPropertyAnimation(effect, b"opacity")
-                    fade_in.setDuration(50)
+                    fade_in.setDuration(120)
                     fade_in.setStartValue(0.0)
                     fade_in.setEndValue(1.0)
                     # 保存引用以防被垃圾回收
                     self._preview_fade_in = fade_in
                     fade_in.start()
-
-                # 保存引用以防被垃圾回收
-                self._preview_fade_out = fade_out
-                fade_out.finished.connect(on_fade_out_finished)
-                fade_out.start()
-            
-            animate_image()
+                except Exception:
+                    effect.setOpacity(1.0)
             if getattr(self, "has_load_more_button", False):
                 allidx = ".."
             else:
@@ -6122,10 +8084,25 @@ class ScreenshotWindow(QDialog):
 
     def closeEvent(self, event):
         """窗口关闭事件，确保停止所有后台线程并重置状态"""
+        # 视频播放器现在是独立顶层窗口，关闭截图窗口时要主动一起关掉
+        try:
+            vp = getattr(self, 'active_dialog', None)
+            if vp is not None:
+                vp.close()
+        except Exception:
+            pass
+
         # 检查并停止 ScreenshotLoaderThread
         if hasattr(self, 'loader_thread') and self.loader_thread:
             if self.loader_thread.isRunning():
                 self.loader_thread.stop()
+
+        # 停止视频缩略图队列，避免关窗后仍在后台解码
+        if getattr(self, '_video_extractor', None) is not None:
+            try:
+                self._video_extractor.stop()
+            except Exception:
+                pass
         
         # 重置懒加载状态变量
         if hasattr(self, 'all_images_loaded'):
@@ -9362,7 +11339,7 @@ class GameSelector(QWidget):
         self.screenshot_window.disable_left_panel_switch = False
         self.screenshot_window.current_index = 0
         self.screenshot_window.current_button_index = 0  # 当前焦点按钮索引
-        self.screenshot_window.in_left_panel = True     # 是否在左侧按钮区域
+        self.screenshot_window._focus_mode = 'left'       # 初始焦点在左面板
         self.screenshot_window.load_all_images = False  # 不加载所有图片，仅加载前6个图片
         self.screenshot_window.update_left_panel_button_styles()
         if game_name:
@@ -9374,7 +11351,7 @@ class GameSelector(QWidget):
             self.screenshot_window = ScreenshotWindow(self)
         self.screenshot_window.disable_left_panel_switch = True 
         self.screenshot_window.current_index = 0
-        self.screenshot_window.in_left_panel = False     # 是否在左侧按钮区域
+        self.screenshot_window._focus_mode = 'grid'       # 初始焦点在截图框
         self.screenshot_window.load_all_images = True   # 加载所有图片
         self.screenshot_window.clear_filter()
         self.screenshot_window.show()
@@ -13713,89 +15690,50 @@ class GameSelector(QWidget):
             return
         if self.is_mouse_simulation_running == True:
             return # 防止鼠标模拟运行时处理手柄输入
-        # 检查 LS 和 RS 键是否同时按下
+        # 检查 LS 和 RS 键是否同时按下 → 调用 Win+Alt+PrtScrn 让 Xbox Game Bar 截图
         if action in ('LS', 'RS'):
-            # 获取当前手柄对象和映射
+            _now_ticks = _get_ticks()
+            # —— 5 秒冷静期：防连按 / 手柄抖动导致重复截图 ——
+            _cooldown_until = getattr(self, '_ls_rs_cooldown_until', 0)
+            if _now_ticks < _cooldown_until:
+                return
+
             for controller_data in self.controller_thread.controllers.values():
                 controller = controller_data['controller']
                 mapping = controller_data['mapping']
                 ls_pressed = controller.get_button(mapping.left_stick_in)
                 rs_pressed = controller.get_button(mapping.right_stick_in)
                 if ls_pressed and rs_pressed:
-                    self.ignore_input_until = _get_ticks() + 3000 
-                    print("LS和RS同时按下！正在截图...")
-                    screenshot = pyautogui.screenshot()
-                
-                    # 智能识别当前游戏名称
-                    def get_current_game_name():
-                        try:
-                            hwnd = win32gui.GetForegroundWindow()
-                            _, pid = win32process.GetWindowThreadProcessId(hwnd)
-                            exe_path = psutil.Process(pid).exe()
-                            exe_path = exe_path.lower()
-                            # 在 valid_apps 里查找匹配的游戏名
-                            for app in valid_apps:
-                                if app["path"].lower() == exe_path:
-                                    return app["name"]
-                        except Exception as e:
-                            print(f"识别游戏名失败: {e}")
-                        return "other"
-                
-                    game_name = get_current_game_name()
-                    # 生成保存路径
-                    now_str = time.strftime("%Y%m%d_%H%M%S")
-                    screenshot_dir = os.path.join(program_directory, "screenshot", game_name)
-                    os.makedirs(screenshot_dir, exist_ok=True)
-                    screenshot_path = os.path.join(screenshot_dir, f"{now_str}.png")
-                    screenshot.save(screenshot_path)
-                    print(f"截图已保存到 {screenshot_path}")
-                
-                    # 新增：截图悬浮窗
-                    class ScreenshotDialog(QDialog):
-                        def __init__(self, image_path, parent=None):
-                            super().__init__(parent)
-                            self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
-                            self.setAttribute(Qt.WA_TranslucentBackground)
-                            self.setModal(False)
-                            self.setFixedSize(480, 160)
-                    
-                            # 用QWidget做内容容器，设置背景和圆角
-                            content_widget = QWidget(self)
-                            content_widget.setObjectName("content_widget")
-                            content_widget.setGeometry(0, 0, 480, 160)
-                            content_widget.setStyleSheet("""
-                                QWidget#content_widget {
-                                    background-color: rgba(30, 30, 30, 230);
-                                    border-radius: 12px;
-                                }
-                            """)
-                    
-                            main_layout = QHBoxLayout(content_widget)
-                            main_layout.setContentsMargins(16, 16, 16, 16)  # 适当内边距
-                    
-                            # 左侧图片
-                            pixmap = QPixmap(image_path).scaled(180, 120, Qt.KeepAspectRatio, Qt.SmoothTransformation)
-                            img_label = QLabel()
-                            img_label.setPixmap(pixmap)
-                            img_label.setFixedSize(180, 120)
-                            img_label.setStyleSheet("background: transparent; margin: 0px; padding: 0px;")
-                            main_layout.addWidget(img_label)
-                    
-                            # 右侧文字
-                            text_layout = QVBoxLayout()
-                            text_layout.setContentsMargins(0, 0, 0, 0)
-                            tip_label = QLabel(f"  截图已保存\n  {game_name}\n  {now_str}.png")
-                            tip_label.setStyleSheet("color: white; font-size: 18px; font-weight: bold; background: transparent; margin: 0px; padding: 0px;")
-                            tip_label.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
-                            text_layout.addWidget(tip_label)
-                            main_layout.addLayout(text_layout)
-                    
-                            self.move(20, 20)
-                            self.show()
-                    
-                            QTimer.singleShot(2000, self.close)
-                
-                    ScreenshotDialog(screenshot_path, self)
+                    # —— LS+RS 禁用检查 ——
+                    # 某些游戏自身使用 LS+RS 组合键，Simplenite 就不再抢占
+                    # 通过三点菜单 → "关闭/开启 当前游戏 LS+RS 截图快捷键" 管理
+                    try:
+                        _hwnd = win32gui.GetForegroundWindow()
+                        _, _pid = win32process.GetWindowThreadProcessId(_hwnd)
+                        _exe = psutil.Process(_pid).exe().lower()
+                        _active_game = next(
+                            (a["name"] for a in valid_apps if a["path"].lower() == _exe),
+                            "",
+                        )
+                        if _active_game and _active_game in settings.get("disabled_ls_rs_games", []):
+                            print(f"LS+RS 已为 {_active_game} 禁用，跳过 Simplenite 截图")
+                            return
+                    except Exception:
+                        pass
+
+                    self.ignore_input_until = _get_ticks() + 3000
+                    self._ls_rs_cooldown_until = _get_ticks() + 5000  # 5s 冷静期
+                    print("LS 和 RS 同时按下 → 触发 Xbox 截图 (Win+Alt+PrtScrn)")
+                    game_name = trigger_xbox_screenshot() or ""
+                    tip = (
+                        self.tr("Xbox 截图已触发，游戏 %1").replace('%1', game_name)
+                        if game_name else self.tr("Xbox 截图已触发")
+                    )
+                    try:
+                        _ToastOverlay(tip, self).show()
+                    except Exception:
+                        pass
+                    break
         # 检查 Back 和 Start 键是否同时按下
         if action in ('BACK', 'START'):
             # 获取当前手柄对象和映射
@@ -20238,54 +22176,145 @@ class SettingsWindow(QWidget):
             self.parent().sync_game_order_to_sunshine(notify=True)
 
     def show_manage_ignored_apps_dialog(self):
+        # 读取 apps.json 获取所有应用名称作为候选列表
+        json_path = os.path.join(APP_INSTALL_PATH, "config", "apps.json")
+        all_app_names = []
+        try:
+            with open(json_path, "r", encoding="utf-8") as f:
+                _data = json.load(f)
+            for _app in _data.get("apps", []):
+                _nm = _app.get("name", "")
+                _nm = re.sub(r'^\d{2} ', '', str(_nm))
+                if _nm and _nm not in all_app_names:
+                    all_app_names.append(_nm)
+        except Exception:
+            pass
+
         dialog = QDialog(self)
         dialog.setWindowTitle(self.tr("管理忽略的应用"))
         dialog.setWindowFlags(Qt.FramelessWindowHint | Qt.Popup)
+        sc = self.parent().scale_factor
         dialog.setStyleSheet(f"""
             QDialog {{
                 background-color: rgba(46, 46, 46, 0.98);
-                border-radius: {int(12 * self.parent().scale_factor)}px;
+                border-radius: {int(12 * sc)}px;
                 border: 2px solid #444444;
             }}
         """)
-        dialog.setFixedSize(int(680 * self.parent().scale_factor), int(420 * self.parent().scale_factor))
+        dialog.setFixedSize(int(900 * sc), int(580 * sc))
 
         layout = QVBoxLayout(dialog)
-        layout.setContentsMargins(int(20 * self.parent().scale_factor), int(20 * self.parent().scale_factor), int(20 * self.parent().scale_factor), int(20 * self.parent().scale_factor))
-        layout.setSpacing(int(12 * self.parent().scale_factor))
+        layout.setContentsMargins(int(20 * sc), int(20 * sc), int(20 * sc), int(20 * sc))
+        layout.setSpacing(int(10 * sc))
 
         label = QLabel(self.tr("忽略列表会过滤游戏库中的指定应用名称，适用于去除 Desktop/Steam Xbox 等系统条目。"))
         label.setWordWrap(True)
-        label.setStyleSheet(f"color: #ffffff; font-size: {int(18 * self.parent().scale_factor)}px;")
+        label.setStyleSheet(f"color: #ffffff; font-size: {int(16 * sc)}px;")
         layout.addWidget(label)
 
-        ignored_apps_list = QListWidget()
-        ignored_apps_list.setStyleSheet(f"QListWidget {{ background-color: #2b2b2b; color: white; border: 1px solid #444444; border-radius: {int(8 * self.parent().scale_factor)}px; padding: {int(8 * self.parent().scale_factor)}px; }} QListWidget::item:selected {{ background-color: #3d6b8f; }}")
-        layout.addWidget(ignored_apps_list)
+        # 左右两栏：左边候选应用列表，右边当前忽略列表
+        split_row = QWidget()
+        split_layout = QHBoxLayout(split_row)
+        split_layout.setContentsMargins(0, 0, 0, 0)
+        split_layout.setSpacing(int(10 * sc))
 
-        ignored_input_row = QWidget()
-        ignored_input_layout = QHBoxLayout(ignored_input_row)
-        ignored_input_layout.setContentsMargins(0, 0, 0, 0)
-        ignored_input_layout.setSpacing(int(8 * self.parent().scale_factor))
+        # === 左边：候选应用 ===
+        left_col = QWidget()
+        left_layout = QVBoxLayout(left_col)
+        left_layout.setContentsMargins(0, 0, 0, 0)
+        left_layout.setSpacing(int(6 * sc))
+
+        left_title = QLabel(self.tr("候选应用（双击添加到忽略）"))
+        left_title.setStyleSheet(f"color: #aaaaaa; font-size: {int(14 * sc)}px;")
+        left_layout.addWidget(left_title)
+
+        candidate_search = QLineEdit()
+        candidate_search.setPlaceholderText(self.tr("搜索候选应用..."))
+        candidate_search.setFixedHeight(int(36 * sc))
+        candidate_search.setStyleSheet(f"QLineEdit {{ background-color: rgba(255, 255, 255, 0.1); color: white; border: 1px solid #444444; border-radius: {int(8 * sc)}px; padding: {int(8 * sc)}px; font-size: {int(14 * sc)}px; }}")
+        left_layout.addWidget(candidate_search)
+
+        candidate_list = QListWidget()
+        candidate_list.setStyleSheet(f"QListWidget {{ background-color: #2b2b2b; color: white; border: 1px solid #444444; border-radius: {int(8 * sc)}px; padding: {int(6 * sc)}px; font-size: {int(14 * sc)}px; }} QListWidget::item:selected {{ background-color: #3d6b8f; }}")
+        left_layout.addWidget(candidate_list)
+
+        add_selected_button = QPushButton(self.tr("添加选中 →"))
+        add_selected_button.setFixedHeight(int(36 * sc))
+        add_selected_button.setStyleSheet(f"QPushButton {{ background-color: #008CBA; color: white; border-radius: {int(8 * sc)}px; font-size: {int(14 * sc)}px; }} QPushButton:hover {{ background-color: #0073a1; }}")
+        left_layout.addWidget(add_selected_button)
+
+        split_layout.addWidget(left_col, 1)
+
+        # === 右边：当前忽略列表 ===
+        right_col = QWidget()
+        right_layout = QVBoxLayout(right_col)
+        right_layout.setContentsMargins(0, 0, 0, 0)
+        right_layout.setSpacing(int(6 * sc))
+
+        right_title = QLabel(self.tr("当前忽略的应用"))
+        right_title.setStyleSheet(f"color: #aaaaaa; font-size: {int(14 * sc)}px;")
+        right_layout.addWidget(right_title)
+
+        ignored_apps_list = QListWidget()
+        ignored_apps_list.setStyleSheet(f"QListWidget {{ background-color: #2b2b2b; color: white; border: 1px solid #444444; border-radius: {int(8 * sc)}px; padding: {int(6 * sc)}px; font-size: {int(14 * sc)}px; }} QListWidget::item:selected {{ background-color: #8f3d3d; }}")
+        right_layout.addWidget(ignored_apps_list)
+
+        remove_button = QPushButton(self.tr("← 移除选中"))
+        remove_button.setFixedHeight(int(36 * sc))
+        remove_button.setStyleSheet(f"QPushButton {{ background-color: #ff4444; color: white; border-radius: {int(8 * sc)}px; font-size: {int(14 * sc)}px; }} QPushButton:hover {{ background-color: #d23a3a; }}")
+        right_layout.addWidget(remove_button)
+
+        split_layout.addWidget(right_col, 1)
+
+        layout.addWidget(split_row, 1)
+
+        # === 底部：手动输入 ===
+        manual_row = QWidget()
+        manual_layout = QHBoxLayout(manual_row)
+        manual_layout.setContentsMargins(0, 0, 0, 0)
+        manual_layout.setSpacing(int(8 * sc))
+
+        manual_label = QLabel(self.tr("手动添加:"))
+        manual_label.setStyleSheet(f"color: #aaaaaa; font-size: {int(14 * sc)}px;")
+        manual_layout.addWidget(manual_label)
 
         ignored_input = QLineEdit()
-        ignored_input.setPlaceholderText("输入要忽略的应用名称")
-        ignored_input.setFixedHeight(int(48 * self.parent().scale_factor))
-        ignored_input.setStyleSheet(f"QLineEdit {{ background-color: rgba(255, 255, 255, 0.1); color: white; border: 1px solid #444444; border-radius: {int(10 * self.parent().scale_factor)}px; padding: {int(10 * self.parent().scale_factor)}px; font-size: {int(18 * self.parent().scale_factor)}px; }}")
-        ignored_input_layout.addWidget(ignored_input)
+        ignored_input.setPlaceholderText(self.tr("输入要忽略的应用名称"))
+        ignored_input.setFixedHeight(int(40 * sc))
+        ignored_input.setStyleSheet(f"QLineEdit {{ background-color: rgba(255, 255, 255, 0.1); color: white; border: 1px solid #444444; border-radius: {int(8 * sc)}px; padding: {int(10 * sc)}px; font-size: {int(15 * sc)}px; }}")
+        manual_layout.addWidget(ignored_input, 1)
 
-        add_button = QPushButton(self.tr("添加"))
-        add_button.setFixedHeight(int(48 * self.parent().scale_factor))
-        add_button.setStyleSheet(f"QPushButton {{ background-color: #008CBA; color: white; border-radius: {int(10 * self.parent().scale_factor)}px; font-size: {int(18 * self.parent().scale_factor)}px; padding: 0 {int(16 * self.parent().scale_factor)}px; }} QPushButton:hover {{ background-color: #0073a1; }}")
-        ignored_input_layout.addWidget(add_button)
+        add_manual_button = QPushButton(self.tr("添加"))
+        add_manual_button.setFixedHeight(int(40 * sc))
+        add_manual_button.setStyleSheet(f"QPushButton {{ background-color: #008CBA; color: white; border-radius: {int(8 * sc)}px; font-size: {int(15 * sc)}px; padding: 0 {int(16 * sc)}px; }} QPushButton:hover {{ background-color: #0073a1; }}")
+        manual_layout.addWidget(add_manual_button)
 
-        remove_button = QPushButton(self.tr("删除选中"))
-        remove_button.setFixedHeight(int(48 * self.parent().scale_factor))
-        remove_button.setStyleSheet(f"QPushButton {{ background-color: #ff4444; color: white; border-radius: {int(10 * self.parent().scale_factor)}px; font-size: {int(18 * self.parent().scale_factor)}px; padding: 0 {int(16 * self.parent().scale_factor)}px; }} QPushButton:hover {{ background-color: #d23a3a; }}")
-        ignored_input_layout.addWidget(remove_button)
-        layout.addWidget(ignored_input_row)
+        layout.addWidget(manual_row)
 
-        def refresh_list():
+        # === 关闭按钮 ===
+        close_button = QPushButton(self.tr("关闭"))
+        close_button.setFixedHeight(int(40 * sc))
+        close_button.setStyleSheet(f"QPushButton {{ background-color: #5f5f5f; color: white; border-radius: {int(8 * sc)}px; font-size: {int(15 * sc)}px; padding: 0 {int(16 * sc)}px; }} QPushButton:hover {{ background-color: #7d7d7d; }}")
+        close_button.clicked.connect(dialog.accept)
+        layout.addWidget(close_button)
+
+        # ========== 逻辑函数 ==========
+        def _current_ignored_set():
+            return set(str(x) for x in settings.get("ignored_apps", []))
+
+        def refresh_candidates(filter_text=""):
+            """刷新候选列表：显示 apps.json 中存在但尚未被忽略的应用"""
+            ignored_set = _current_ignored_set()
+            filter_text = filter_text.strip().lower()
+            candidate_list.clear()
+            for name in all_app_names:
+                if name in ignored_set:
+                    continue
+                if filter_text and filter_text not in name.lower():
+                    continue
+                candidate_list.addItem(str(name))
+
+        def refresh_ignored():
             ignored_apps_list.clear()
             for item in settings.get("ignored_apps", []):
                 ignored_apps_list.addItem(str(item))
@@ -20297,39 +22326,60 @@ class SettingsWindow(QWidget):
             if self.parent() and hasattr(self.parent(), "deep_reload_games"):
                 self.parent().deep_reload_games()
 
-        def add_item():
+        def add_names_to_ignore(names):
+            """将一组名称添加到忽略列表（去重）"""
+            ignored = list(settings.get("ignored_apps", []))
+            changed = False
+            for name in names:
+                name = str(name).strip()
+                if name and name not in ignored:
+                    ignored.append(name)
+                    changed = True
+            if not changed:
+                return
+            settings["ignored_apps"] = ignored
+            refresh_ignored()
+            refresh_candidates(candidate_search.text())
+            save_settings_and_reload()
+
+        def add_from_candidate():
+            selected = candidate_list.selectedItems()
+            if not selected:
+                return
+            add_names_to_ignore([w.text() for w in selected])
+
+        def add_manual():
             name = ignored_input.text().strip()
             if not name:
                 return
-            ignored = settings.get("ignored_apps", [])
-            if name in ignored:
-                return
-            ignored.append(name)
-            settings["ignored_apps"] = ignored
+            add_names_to_ignore([name])
             ignored_input.clear()
-            refresh_list()
-            save_settings_and_reload()
 
-        def remove_item():
+        def remove_selected():
             selected = ignored_apps_list.selectedItems()
             if not selected:
                 return
             ignored = [item for item in settings.get("ignored_apps", []) if item not in [w.text() for w in selected]]
             settings["ignored_apps"] = ignored
-            refresh_list()
+            refresh_ignored()
+            refresh_candidates(candidate_search.text())
             save_settings_and_reload()
 
-        add_button.clicked.connect(add_item)
-        remove_button.clicked.connect(remove_item)
-        refresh_list()
+        # 连接信号
+        add_selected_button.clicked.connect(add_from_candidate)
+        remove_button.clicked.connect(remove_selected)
+        add_manual_button.clicked.connect(add_manual)
+        ignored_input.returnPressed.connect(add_manual)
+        # 双击候选列表直接添加
+        candidate_list.itemDoubleClicked.connect(lambda _item: add_from_candidate())
+        # 搜索过滤
+        candidate_search.textChanged.connect(refresh_candidates)
 
-        close_button = QPushButton(self.tr("关闭"))
-        close_button.setFixedHeight(int(48 * self.parent().scale_factor))
-        close_button.setStyleSheet(f"QPushButton {{ background-color: #5f5f5f; color: white; border-radius: {int(10 * self.parent().scale_factor)}px; font-size: {int(18 * self.parent().scale_factor)}px; padding: 0 {int(16 * self.parent().scale_factor)}px; }} QPushButton:hover {{ background-color: #7d7d7d; }}")
-        close_button.clicked.connect(dialog.accept)
-        layout.addWidget(close_button)
+        # 初始刷新
+        refresh_candidates()
+        refresh_ignored()
 
-        dialog.move(self.parent().x() + int(80 * self.parent().scale_factor), self.parent().y() + int(80 * self.parent().scale_factor))
+        dialog.move(self.parent().x() + int(80 * sc), self.parent().y() + int(80 * sc))
         dialog.exec_()
 
     def update_buttonsindexset(self, value):
