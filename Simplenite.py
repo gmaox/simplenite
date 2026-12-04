@@ -41,7 +41,7 @@ except Exception as _e:
 VIDEO_EXTS = (".mp4", ".mkv", ".mov", ".avi", ".webm")
 from ctypes import wintypes
 
-APP_VERSION = "0.98.0"
+APP_VERSION = "0.98.1"
 
 #& C:/Users/86150/AppData/Local/Programs/Python/Python38/python.exe -m PyInstaller --add-data "fav.ico;." --add-data '1.png;.' --add-data 'pssuspend64.exe;.' -w Simplenite.py -i '.\fav.ico' --uac-admin --noconfirm
 # 定义 Windows API 函数
@@ -422,7 +422,7 @@ settings = {
     "debug_output_window": False,
     "disable_startup_fly_in_animation": False,
     "sync_game_order_with_sunshine": False,
-    "ignored_apps": ["Desktop", "Steam Big Picture", "Xbox Game"],
+    "ignored_apps": ["Desktop", "Steam Big Picture", "Xbox Game", "桌面", "Steam Big Picture 模式", "Xbox 游戏", "大屏"],
     "auto_backup": {
         "enabled": False,
         "min_play_minutes": 5,
@@ -437,7 +437,7 @@ try:
         with open(settings_path, "r", encoding="utf-8") as f:
             settings = json.load(f)
     if "ignored_apps" not in settings:
-        settings["ignored_apps"] = ["Desktop", "Steam Big Picture", "Xbox Game"]
+        settings["ignored_apps"] = ["Desktop", "Steam Big Picture", "Xbox Game", "桌面", "Steam Big Picture 模式", "Xbox 游戏", "大屏"]
     # 确保 auto_backup 配置存在且字段完整（兼容旧配置文件）
     _ab_default = {"enabled": False, "min_play_minutes": 5, "list_mode": "blacklist", "blacklist": [], "whitelist": []}
     _ab = settings.get("auto_backup", {})
@@ -554,7 +554,7 @@ def load_apps():
     ###下面俩行代码用于SunshineAppManager的伪排序清除，若感到困惑可删除###
     for idx, entry in enumerate(data.get("apps", [])):
         entry["name"] = re.sub(r'^\d{2} ', '', entry.get("name", ""))
-    ignored_apps = [str(item).strip() for item in settings.get("ignored_apps", ["Desktop", "Steam Big Picture", "Xbox Game"])]
+    ignored_apps = [str(item).strip() for item in settings.get("ignored_apps", ["Desktop", "Steam Big Picture", "Xbox Game", "桌面", "Steam Big Picture 模式", "Xbox 游戏", "大屏"])]
     # 仅保留 name 不在 ignored_apps 且 image-path 存在且非空的条目
     games = [
         app for app in data.get("apps", [])
@@ -16881,14 +16881,24 @@ class GameSelector(QWidget):
         # 计算悬浮窗位置
         button_pos = self.more_button.mapToGlobal(self.more_button.rect().bottomLeft())
         self.floating_window.move(button_pos.x(), button_pos.y() + 10)
-        
-        # 初始加载工具标签页的按钮
-        self.floating_window.load_tab_buttons(0)
-        self.floating_window.tabs_loaded[0] = True
-        self.floating_window.update_highlight()
-        
-        # 显示窗口（带打开动画）
-        self.floating_window.show()
+
+        # 先显示窗口，再在下一轮事件循环加载按钮与图标，
+        # 避免进程扫描/图标解析阻塞首帧导致的明显卡顿
+        window = self.floating_window
+        window.show()
+
+        def _load_content():
+            if self.floating_window is not window:
+                return
+            try:
+                window.load_tab_buttons(0)
+                window.tabs_loaded[0] = True
+                window.update_highlight()
+            except RuntimeError:
+                # 窗口已在加载前被销毁
+                pass
+
+        QTimer.singleShot(0, _load_content)
 
     def execute_more_item(self, file=None):
         """执行更多选项中的项目"""
@@ -18233,6 +18243,21 @@ class FloatingWindow(QWidget):
             QWidget {{
                 background-color: rgba(40, 40, 40, 0.8);
             }}
+            QPushButton {{
+                background-color: transparent;
+                color: white;
+                font-size: {int(20 * parent.scale_factor * 1.4)}px;
+                min-width: {int(48 * parent.scale_factor * 1.4)}px;
+                min-height: {int(64 * parent.scale_factor * 1.4)}px;
+                border: none;
+                border-radius: {int(4 * parent.scale_factor * 1.4)}px;
+            }}
+            QPushButton:hover {{
+                background-color: rgba(255, 255, 255, 0.2);
+            }}
+            QPushButton:pressed {{
+                background-color: rgba(255, 255, 255, 0.3);
+            }}
         """)
         
         # 定义字母表，按照图示排列
@@ -18251,23 +18276,6 @@ class FloatingWindow(QWidget):
         for row, letters in enumerate(alphabet):
             for col, letter in enumerate(letters):
                 btn = QPushButton(letter)
-                btn.setStyleSheet(f"""
-                    QPushButton {{
-                        background-color: transparent;
-                        color: white;
-                        font-size: {int(20 * parent.scale_factor * 1.4)}px;
-                        min-width: {int(48 * parent.scale_factor * 1.4)}px;
-                        min-height: {int(64 * parent.scale_factor * 1.4)}px;
-                        border: none;
-                        border-radius: {int(4 * parent.scale_factor * 1.4)}px;
-                    }}
-                    QPushButton:hover {{
-                        background-color: rgba(255, 255, 255, 0.2);
-                    }}
-                    QPushButton:pressed {{
-                        background-color: rgba(255, 255, 255, 0.3);
-                    }}
-                """)
                 btn.clicked.connect(lambda checked, l=letter: self.jump_to_letter(l))
                 self.alphabet_layout.addWidget(btn, row, col)
                 self.alphabet_buttons[letter] = btn
@@ -18303,6 +18311,11 @@ class FloatingWindow(QWidget):
         self.in_delete_mode = False
         self.delete_file_index = 0
         self.delete_files = []
+
+        # 高亮状态缓存，避免每次导航都重设全部按钮样式
+        self._highlighted_index = -1
+        self._highlighted_tab = -1
+        self._highlighted_color = None
     
     def show(self):
         """显示窗口，带打开动画效果"""
@@ -18857,6 +18870,11 @@ class FloatingWindow(QWidget):
         if not layout:
             print(f"警告: 标签页 {tab_index} 的布局未找到")
             return
+
+        # 按钮即将重建，失效高亮缓存
+        self._highlighted_index = -1
+        self._highlighted_tab = -1
+        self._highlighted_color = None
         
         # 清空布局中的所有按钮（保留添加和删除按钮）
         for i in reversed(range(layout.count())):
@@ -18874,20 +18892,10 @@ class FloatingWindow(QWidget):
         
         # 加载对应标签页的按钮
         if tab_index == 0:  # 工具标签页
-            # 获取当前运行的所有进程
+            # 运行状态扫描较慢，延后到按钮显示后执行，避免阻塞首帧
             self.current_running_apps.clear()
-            for process in psutil.process_iter(['pid', 'exe']):
-                try:
-                    exe_path = process.info['exe']
-                    if exe_path:
-                        for app in more_apps:
-                            if exe_path.lower() == app['path'].lower():
-                                self.current_running_apps.add(app['name'])
-                                break
-                except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
-                    continue
+            QTimer.singleShot(0, self._refresh_running_apps)
             
-            # 创建按钮
             self.files = self.get_files()
             sorted_files = self.sort_files()
             for file in sorted_files:
@@ -18932,9 +18940,8 @@ class FloatingWindow(QWidget):
                     self.tab_buttons[tab_index].append(item.widget())
         
         elif tab_index == 2:  # 全部应用标签页
-            # 显示加载动画
-            from PyQt5.QtWidgets import QLabel, QVBoxLayout, QWidget
-            from PyQt5.QtCore import Qt, QTimer
+            # 显示加载动画（QMovie 未在模块顶部导入，此处局部导入；其余控件与 QTimer 已全局导入，
+            # 不要在此局部导入 QTimer，否则会遮蔽全局名字导致前面的使用变成 UnboundLocalError）
             from PyQt5.QtGui import QMovie
             
             # 清空当前布局
@@ -19177,15 +19184,47 @@ class FloatingWindow(QWidget):
         painter.end() 
         return QIcon(pix)
     
+    # 图标缓存：{(小写绝对路径, 尺寸): (mtime_ns, 文件大小, QIcon)}
+    # 避免每次打开工具页都重新解析 exe/lnk 图标（解析开销大，是打开卡顿的主要来源）
+    _icon_cache = {}
+    _wscript_shell = None
+
     def _get_icon_for_file(self, file_path, size=24):
-        """获取文件图标（通用方法）"""
+        """获取文件图标（带缓存）"""
+        try:
+            abs_path = os.path.abspath(file_path) if not os.path.isabs(file_path) else file_path
+            st = None
+            try:
+                st = os.stat(abs_path)
+            except OSError:
+                pass
+            if st is not None:
+                key = (abs_path.lower(), size)
+                hit = FloatingWindow._icon_cache.get(key)
+                if hit is not None and hit[0] == st.st_mtime_ns and hit[1] == st.st_size:
+                    return hit[2]
+                icon = self._extract_icon_for_file(file_path, size)
+                if len(FloatingWindow._icon_cache) > 512:
+                    FloatingWindow._icon_cache.clear()
+                FloatingWindow._icon_cache[key] = (st.st_mtime_ns, st.st_size, icon)
+                return icon
+        except Exception:
+            pass
+        return self._extract_icon_for_file(file_path, size)
+
+    def _extract_icon_for_file(self, file_path, size=24):
+        """解析文件图标（较慢，结果由 _get_icon_for_file 缓存）"""
         import os
         try:
             abs_path = os.path.abspath(file_path) if not os.path.isabs(file_path) else file_path
             # 如果是快捷方式，解析目标
             if abs_path.lower().endswith('.lnk'):
                 try:
-                    shell = win32com.client.Dispatch('WScript.Shell')
+                    # 复用同一个 COM 对象，避免每个快捷方式都重新创建（创建开销较大）
+                    shell = FloatingWindow._wscript_shell
+                    if shell is None:
+                        shell = win32com.client.Dispatch('WScript.Shell')
+                        FloatingWindow._wscript_shell = shell
                     shortcut = shell.CreateShortCut(abs_path)
                     target = shortcut.Targetpath
                     if target and os.path.exists(target):
@@ -19297,14 +19336,8 @@ class FloatingWindow(QWidget):
         """)
         
         # 检查是否在运行中（仅工具标签页）
-        if item.get("type") == "tool":
-            truncated_name = self.truncate_text(item["name"])
-            if item["name"] in settings.get("more_favorites", []):
-                btn.setText(f"⭐ {truncated_name}")
-            if item["name"] in self.current_running_apps:
-                btn.setText(f"🟢 {truncated_name}")
-            if item["name"] in settings.get("more_favorites", []) and item["name"] in self.current_running_apps:
-                btn.setText(f"⭐🟢 {truncated_name}")
+        btn._floating_item = item
+        self._update_item_button_text(btn, item)
         
         # 为文件夹添加特殊的点击事件处理
         if item.get("type") == "start_menu_folder":
@@ -19322,6 +19355,48 @@ class FloatingWindow(QWidget):
         self.tab_buttons[tab_index].append(btn)
         self.buttons.append(btn)
         return btn
+
+    def _update_item_button_text(self, btn, item):
+        """按收藏/运行状态更新按钮文字（仅工具标签页）"""
+        if item.get("type") != "tool":
+            return
+        truncated_name = self.truncate_text(item["name"])
+        favorites = settings.get("more_favorites", [])
+        is_favorite = item["name"] in favorites
+        is_running = item["name"] in self.current_running_apps
+        if is_favorite and is_running:
+            text = f"⭐🟢 {truncated_name}"
+        elif is_favorite:
+            text = f"⭐ {truncated_name}"
+        elif is_running:
+            text = f"🟢 {truncated_name}"
+        else:
+            text = truncated_name
+        btn.setText(text)
+
+    def _refresh_running_apps(self):
+        """异步刷新工具的运行状态（进程扫描较慢，避免阻塞首帧）"""
+        try:
+            running = set()
+            if more_apps:
+                app_path_to_name = {app['path'].lower(): app['name'] for app in more_apps if app.get('path')}
+                for process in psutil.process_iter(['pid', 'exe']):
+                    try:
+                        exe_path = process.info['exe']
+                        if exe_path:
+                            name = app_path_to_name.get(exe_path.lower())
+                            if name:
+                                running.add(name)
+                    except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                        continue
+            self.current_running_apps = running
+            for btn in self.tab_buttons.get(0, []):
+                item = getattr(btn, '_floating_item', None)
+                if item is not None:
+                    self._update_item_button_text(btn, item)
+        except RuntimeError:
+            # 窗口已被销毁
+            pass
     
     def handle_folder_click(self, folder_item):
         """处理文件夹点击事件"""
@@ -19337,6 +19412,11 @@ class FloatingWindow(QWidget):
         layout = self.tab_layouts.get(2)  # 全部应用标签页的索引是2
         if not layout:
             return
+
+        # 按钮即将重建，失效高亮缓存
+        self._highlighted_index = -1
+        self._highlighted_tab = -1
+        self._highlighted_color = None
         
         # 清空布局中的所有按钮
         for i in reversed(range(layout.count())):
@@ -19675,6 +19755,10 @@ class FloatingWindow(QWidget):
         
         # 删除模式下使用红色边框
         if self.in_delete_mode:
+            # 删除模式会重设全部按钮样式，退出后需要完整刷新
+            self._highlighted_index = -1
+            self._highlighted_tab = -1
+            self._highlighted_color = None
             border_color = "#ff0000"
             selected_btn = None  # 记录当前选中按钮，用于滚动跟随
             # 在删除模式下，应该显示delete_files的高亮
@@ -19720,32 +19804,59 @@ class FloatingWindow(QWidget):
             self._ensure_button_visible(selected_btn)
             return
         
-        for i, button in enumerate(current_tab_buttons):
-            if i == self.current_index:
-                button.setStyleSheet(f"""
-                    QPushButton {{
-                        background-color: transparent;
-                        color: white;
-                        text-align: left;
-                        padding: {int(10 * self.parent().scale_factor * 1.4)}px;
-                        border: {int(2 * self.parent().scale_factor * 1.4)}px solid {border_color};
-                        font-size: {int(16 * self.parent().scale_factor * 1.4)}px;
-                    }}
-                """)
-            else:
-                button.setStyleSheet(f"""
-                    QPushButton {{
-                        background-color: transparent;
-                        color: white;
-                        text-align: left;
-                        padding: {int(10 * self.parent().scale_factor * 1.4)}px;
-                        border: none;
-                        font-size: {int(16 * self.parent().scale_factor * 1.4)}px;
-                    }}
-                    QPushButton:hover {{
-                        background-color: rgba(255, 255, 255, 0.1);
-                    }}
-                """)
+        try:
+            normal_style = f"""
+                QPushButton {{
+                    background-color: transparent;
+                    color: white;
+                    text-align: left;
+                    padding: {int(10 * self.parent().scale_factor * 1.4)}px;
+                    border: none;
+                    font-size: {int(16 * self.parent().scale_factor * 1.4)}px;
+                }}
+                QPushButton:hover {{
+                    background-color: rgba(255, 255, 255, 0.1);
+                }}
+            """
+            active_style = f"""
+                QPushButton {{
+                    background-color: transparent;
+                    color: white;
+                    text-align: left;
+                    padding: {int(10 * self.parent().scale_factor * 1.4)}px;
+                    border: {int(2 * self.parent().scale_factor * 1.4)}px solid {border_color};
+                    font-size: {int(16 * self.parent().scale_factor * 1.4)}px;
+                }}
+            """
+        except RuntimeError:
+            return
+
+        # 只更新发生变化的按钮，避免每次导航都重设全部按钮样式
+        need_full = (
+            self._highlighted_index < 0
+            or self._highlighted_tab != self.current_tab_index
+            or self._highlighted_color != border_color
+        )
+        if need_full:
+            for i, button in enumerate(current_tab_buttons):
+                try:
+                    button.setStyleSheet(active_style if i == self.current_index else normal_style)
+                except RuntimeError:
+                    continue
+        else:
+            prev_index = self._highlighted_index
+            if 0 <= prev_index < len(current_tab_buttons) and prev_index != self.current_index:
+                try:
+                    current_tab_buttons[prev_index].setStyleSheet(normal_style)
+                except RuntimeError:
+                    pass
+            try:
+                current_tab_buttons[self.current_index].setStyleSheet(active_style)
+            except RuntimeError:
+                return
+        self._highlighted_index = self.current_index
+        self._highlighted_tab = self.current_tab_index
+        self._highlighted_color = border_color
         
         # 调整滚动位置，确保当前高亮的按钮在窗口可见范围内
         if current_tab_buttons and self.current_index < len(current_tab_buttons):
