@@ -24,8 +24,8 @@ from PyQt5 import QtWidgets
 from PyQt5 import QtGui
 from PIL import Image, ImageFilter
 import win32gui,win32process,psutil,win32api,win32ui,win32security,math
-from PyQt5.QtWidgets import QApplication, QListWidgetItem, QMainWindow, QMessageBox, QScroller, QSystemTrayIcon, QMenu , QVBoxLayout, QDialog, QGridLayout, QWidget, QPushButton, QLabel, QDesktopWidget, QHBoxLayout, QFileDialog, QSlider, QLineEdit, QProgressBar, QScrollArea, QFrame, QTabWidget, QStackedWidget, QTextEdit, QListWidget, QCheckBox, QSpinBox, QComboBox, QWidgetAction
-from PyQt5.QtGui import QPainter, QPen, QBrush, QFont, QPixmap, QIcon, QColor, QLinearGradient, QKeySequence, QImage
+from PyQt5.QtWidgets import QApplication, QListWidgetItem, QMainWindow, QMessageBox, QScroller, QSystemTrayIcon, QMenu , QVBoxLayout, QDialog, QGridLayout, QWidget, QPushButton, QLabel, QDesktopWidget, QHBoxLayout, QFileDialog, QSlider, QLineEdit, QProgressBar, QScrollArea, QFrame, QTabWidget, QStackedWidget, QTextEdit, QListWidget, QCheckBox, QSpinBox, QComboBox, QWidgetAction, QSizePolicy
+from PyQt5.QtGui import QPainter, QPen, QBrush, QFont, QPixmap, QIcon, QColor, QLinearGradient, QKeySequence, QImage, QPalette
 from PyQt5.QtCore import QDateTime, QSize, Qt, QThread, pyqtSignal, pyqtSlot, QTimer, QPoint, QProcess, QPropertyAnimation, QRect, QObject, QEasingCurve, QParallelAnimationGroup, QTranslator
 import subprocess, time, os,win32con, ctypes, re, win32com.client, ctypes, time, pyautogui
 
@@ -1653,6 +1653,17 @@ def _is_video_path(path):
 
 
 def _video_thumb_cache_dir():
+    """视频封面缓存目录：程序目录/screenshot/video_thumb_cache。
+
+    首次解析视频封面时保存到这里，之后直接复用，避免每次重新解码视频。
+    若程序目录不可写（例如安装在 Program Files），退回系统临时目录。
+    """
+    d = os.path.join(program_directory, "screenshot", "video_thumb_cache")
+    try:
+        os.makedirs(d, exist_ok=True)
+        return d
+    except Exception:
+        pass
     base = os.environ.get("TEMP") or os.environ.get("TMP") or program_directory
     d = os.path.join(base, "simplenite_videothumb")
     try:
@@ -1949,16 +1960,21 @@ class VideoThumbnailExtractor(QObject):
 class VideoPlayerDialog(QDialog):
     """全屏视频播放器（QMediaPlayer + QVideoWidget），带底部控制条。
 
-    鼠标：单击画面 播放/暂停；底部控制条可拖动进度、点按钮；
+    鼠标：单击画面 播放/暂停，双击画面 退出播放；底部控制条可拖动进度、点按钮；
     手柄/键盘：A/空格 播放暂停，B/Esc 关闭，左右快退/快进 5s。
     """
     # 解码失败转系统播放器时发出，告诉截图窗口不要把焦点抢回来
     skip_focus_restore = pyqtSignal()
 
-    def __init__(self, path, parent=None, scale_factor=1.0):
+    def __init__(self, path, parent=None, scale_factor=1.0,
+                 media_list=None, media_index=0, navigate_callback=None):
         super().__init__(parent)
         self.path = path
         self.scale_factor = scale_factor
+        self._media_list = list(media_list or [])
+        self._media_index = max(0, int(media_index or 0))
+        # 切换到非视频项（图片）时回调截图窗口打开图片预览
+        self._navigate_callback = navigate_callback
         sc = max(0.8, float(scale_factor) if scale_factor else 1.0)
         # 独立顶层窗口（parent 传 None）：不挂在主窗口/截图窗口下，
         # 关闭时不会连带改变它们的激活状态与键盘/手柄事件分发。
@@ -1966,6 +1982,12 @@ class VideoPlayerDialog(QDialog):
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
         self.setAttribute(Qt.WA_DeleteOnClose)
         self.setMouseTracking(True)
+        # 对话框自身背景设为黑色：否则视频两侧留白会露出默认白色底，
+        # 使左右切换按钮看起来是白底（黑色视频 + 白色边缘很突兀）。
+        self.setAutoFillBackground(True)
+        _pal = self.palette()
+        _pal.setColor(QPalette.Window, QColor(0, 0, 0))
+        self.setPalette(_pal)
         self._seeking = False
         self._controls_visible = True
 
@@ -1974,12 +1996,75 @@ class VideoPlayerDialog(QDialog):
         # 让鼠标事件穿透视频区到本对话框，便于 点击切换播放/移动显示控制条；
         # 控制条不透明，自行处理其上的点击。
         self._video.setAttribute(Qt.WA_TransparentForMouseEvents)
+        # 视频区域必须纵向 Expanding，否则外层布局会把它压成一行高度
+        self._video.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self._player.setVideoOutput(self._video)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
-        root.addWidget(self._video, 1)
+
+        sf = float(scale_factor) if scale_factor else 1.0
+        if sf < 0.5:
+            sf = 0.5
+
+        # —— 顶部信息栏（样式与截图全屏预览一致）——
+        self._info_bar = QLabel(self)
+        self._info_bar.setStyleSheet(f"""
+            QLabel {{
+                background-color: rgba(0, 0, 0, 0.8);
+                color: white;
+                font-size: {int(18 * sf)}px;
+                padding: {int(12 * sf)}px {int(20 * sf)}px;
+                border-bottom: {int(1 * sf)}px solid rgba(255, 255, 255, 0.1);
+            }}
+        """)
+        self._info_bar.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        self._info_bar.setFixedHeight(int(50 * sf))
+        self._info_bar.setTextFormat(Qt.RichText)
+        self._info_bar.setTextInteractionFlags(Qt.TextBrowserInteraction)
+        self._info_bar.setOpenExternalLinks(False)
+        self._info_bar.linkActivated.connect(self._on_info_bar_link)
+        root.addWidget(self._info_bar)
+
+        # 左右切换按钮包裹视频画面，样式与截图全屏预览一致
+        h_layout = QHBoxLayout()
+        h_layout.setContentsMargins(0, 0, 0, 0)
+        h_layout.setSpacing(0)
+        arrow_style = f"""
+            QPushButton {{
+                background-color: rgba(0, 0, 0, 0.45);
+                color: white;
+                font-size: {int(36 * sf)}px;
+                border: none;
+            }}
+            QPushButton:hover {{ background-color: rgba(0, 0, 0, 0.65); }}
+        """
+        self._btn_prev = QPushButton("←", self)
+        # QSS 的 width 对 QPushButton 不可靠，这里用 setFixedWidth 固定按钮宽度；
+        # WA_StyledBackground 确保 QSS 背景色一定绘制（避免露出白色底）。
+        self._btn_prev.setAttribute(Qt.WA_StyledBackground, True)
+        # QPushButton 默认纵向 sizePolicy 是 Fixed，会让所在水平布局的最大高度
+        # 被限制成按钮的 sizeHint（约几十像素），导致视频区被压成一条、控制条贴在顶部。
+        # 改成纵向 Expanding，让视频行能撑满整个窗口。
+        self._btn_prev.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Expanding)
+        self._btn_prev.setFixedWidth(int(50 * sf))
+        self._btn_prev.setStyleSheet(arrow_style)
+        self._btn_prev.setCursor(Qt.PointingHandCursor)
+        self._btn_prev.clicked.connect(lambda: self._navigate(-1))
+        h_layout.addWidget(self._btn_prev)
+
+        h_layout.addWidget(self._video, 1)
+
+        self._btn_next = QPushButton("→", self)
+        self._btn_next.setAttribute(Qt.WA_StyledBackground, True)
+        self._btn_next.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Expanding)
+        self._btn_next.setFixedWidth(int(50 * sf))
+        self._btn_next.setStyleSheet(arrow_style)
+        self._btn_next.setCursor(Qt.PointingHandCursor)
+        self._btn_next.clicked.connect(lambda: self._navigate(1))
+        h_layout.addWidget(self._btn_next)
+        root.addLayout(h_layout, 1)
 
         # —— 底部控制条 ——
         self._ctrl_bar = QFrame(self)
@@ -2044,6 +2129,7 @@ class VideoPlayerDialog(QDialog):
         self._fallback_watchdog.timeout.connect(self._check_fallback)
         self._fallback_watchdog.start(5000)
 
+        self._update_media_info()
         self.showFullScreen()
         self.raise_()
 
@@ -2055,21 +2141,124 @@ class VideoPlayerDialog(QDialog):
         if not self._controls_visible:
             self._controls_visible = True
             self._ctrl_bar.setVisible(True)
+            # 信息栏和左右切换键与进度条同步显隐（与截图全屏预览保持一致）
+            self._info_bar.setVisible(True)
+            self._btn_prev.setVisible(True)
+            self._btn_next.setVisible(True)
         self._schedule_hide()
 
     def _hide_controls(self):
         if self._controls_visible:
             self._controls_visible = False
             self._ctrl_bar.setVisible(False)
+            self._info_bar.setVisible(False)
+            self._btn_prev.setVisible(False)
+            self._btn_next.setVisible(False)
+
+    # ---------- 顶部信息栏 / 左右切换 ----------
+    def _current_media_item(self):
+        try:
+            if 0 <= self._media_index < len(self._media_list):
+                return self._media_list[self._media_index]
+        except Exception:
+            pass
+        return None
+
+    def _update_media_info(self):
+        """更新顶部信息栏：游戏名 / 时间（序号/总数）+ 左右切换链接。"""
+        try:
+            item = self._current_media_item()
+            if not item:
+                # 没有上下文列表（例如外部直接调用）时，至少显示文件名
+                self._info_bar.setText(os.path.basename(self.path or ""))
+                can_nav = False
+            else:
+                path, game, ts = item[0], item[1], item[2]
+                total = len(self._media_list)
+                timestamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts))
+                tr_left = self.tr('左切换')
+                tr_right = self.tr('右切换')
+                tr_back = self.tr('返回')
+                tr_pause = self.tr('播放/暂停')
+                self._info_bar.setText(
+                    f"{game} / {timestamp}  （{self._media_index + 1}/{total}）    "
+                    f"<a href='prev' style='color: white;'>← {tr_left}</a>    "
+                    f"<a href='next' style='color: white;'>→ {tr_right}</a>    "
+                    f"<a href='play' style='color: white;'>A/{tr_pause}</a>    "
+                    f"<a href='back' style='color: white;'>B,Esc/{tr_back}</a>"
+                )
+                can_nav = total > 1
+            # 只有一条媒体时没有可切换目标，隐藏左右箭头
+            self._btn_prev.setVisible(can_nav and self._controls_visible)
+            self._btn_next.setVisible(can_nav and self._controls_visible)
+        except Exception:
+            pass
+
+    def _on_info_bar_link(self, link):
+        if link == 'prev':
+            self._navigate(-1)
+        elif link == 'next':
+            self._navigate(1)
+        elif link == 'play':
+            self._toggle_play()
+        elif link == 'back':
+            self.close()
+        self._show_controls()
+
+    def _navigate(self, delta):
+        """切换到上/下一条媒体：视频在原地换源，图片交给截图窗口预览。"""
+        if not self._media_list:
+            return
+        try:
+            new_idx = (self._media_index + delta) % len(self._media_list)
+            path = self._media_list[new_idx][0]
+            if _is_video_path(path) and os.path.isfile(path):
+                self._media_index = new_idx
+                self._load_media(path)
+                self._update_media_info()
+            else:
+                # 图片：关闭播放器，让截图窗口打开图片全屏预览
+                cb = self._navigate_callback
+                self.close()
+                if cb:
+                    QTimer.singleShot(120, lambda: cb(new_idx))
+        except Exception as e:
+            print(f"视频切换失败: {e}")
+
+    def _load_media(self, path):
+        """原地加载另一条视频并恢复播放（重置解码失败兜底计时）。"""
+        try:
+            self.path = path
+            self._fallback_done = False
+            if not self._fallback_watchdog.isActive():
+                self._fallback_watchdog.start(5000)
+            self._player.stop()
+            self._player.setMedia(QMediaContent(_QtQUrl.fromLocalFile(path)))
+            self._player.play()
+        except Exception as e:
+            print(f"视频换源失败: {e}")
 
     def mouseMoveEvent(self, e):
         self._show_controls()
         super().mouseMoveEvent(e)
 
+    def _is_on_overlay(self, pos):
+        """判断点击位置是否落在信息栏/左右切换键/进度条上。"""
+        overlays = (self._ctrl_bar, self._info_bar, self._btn_prev, self._btn_next)
+        return any(w.geometry().contains(pos) for w in overlays if w.isVisible())
+
     def mousePressEvent(self, e):
-        if e.button() == Qt.LeftButton and not self._ctrl_bar.geometry().contains(e.pos()):
+        # 单击画面：播放/暂停（点在信息栏/左右切换键/进度条上时不处理）
+        if e.button() == Qt.LeftButton and not self._is_on_overlay(e.pos()):
             self._toggle_play()
         super().mousePressEvent(e)
+
+    def mouseDoubleClickEvent(self, e):
+        # 双击画面：退出播放；双击信息栏/按钮/进度条不退出
+        if e.button() == Qt.LeftButton and not self._is_on_overlay(e.pos()):
+            self.close()
+            return
+        super().mouseDoubleClickEvent(e)
 
     # ---------- 播放控制 ----------
     @staticmethod
@@ -2180,6 +2369,10 @@ class VideoPlayerDialog(QDialog):
             self.close()
         elif action in ("A",):
             self._toggle_play()
+        elif action in ("LB",):
+            self._navigate(-1)
+        elif action in ("RB",):
+            self._navigate(1)
         elif action in ("LEFT",):
             try:
                 self._player.setPosition(max(0, self._player.position() - 5000))
@@ -2337,6 +2530,9 @@ class ScreenshotScannerThread(QThread):
                 for game in os.listdir(legacy_dir):
                     if not self.running:
                         break
+                    # video_thumb_cache 是视频封面缓存目录（screenshot/video_thumb_cache），不是游戏截图
+                    if game.lower() == "video_thumb_cache":
+                        continue
                     game_dir = os.path.join(legacy_dir, game)
                     if not os.path.isdir(game_dir):
                         continue
@@ -6690,6 +6886,19 @@ class ScreenshotWindow(QDialog):
             "remove": on_remove_clicked,
         }
 
+    def sync_geometry(self):
+        """分辨率/父窗口尺寸变化后同步本窗口尺寸与位置（保留当前筛选与已加载图片）。"""
+        try:
+            parent = self.parent()
+            if parent is not None:
+                self.scale_factor = getattr(parent, 'scale_factor', self.scale_factor)
+            screen = QDesktopWidget().screenGeometry()
+            parent_height = parent.height() if parent is not None else screen.height()
+            self.resize(screen.width(), max(200, parent_height - int(70 * self.scale_factor)))
+            self.move(0, 0)
+        except Exception as e:
+            print(f"同步截图窗口尺寸失败: {e}")
+
     def _show_toast_overlay(self, text):
         """弹出一个短暂的提示气泡（顶层窗口，不受 parent hide 影响）。"""
         try:
@@ -7547,7 +7756,18 @@ class ScreenshotWindow(QDialog):
                 self._prev_foreground_hwnd = win32gui.GetForegroundWindow()
             except Exception:
                 self._prev_foreground_hwnd = None
-            player = VideoPlayerDialog(path, parent=None, scale_factor=self.scale_factor)
+            # 传入当前截图/视频列表，播放器据此显示与截图预览一致的信息栏和左右切换
+            media_list = list(getattr(self, 'current_screenshots', []) or [])
+            try:
+                media_index = [it[0] for it in media_list].index(path)
+            except ValueError:
+                media_index = getattr(self, 'preview_index', 0)
+                if not (0 <= media_index < len(media_list)):
+                    media_index = 0
+            player = VideoPlayerDialog(
+                path, parent=None, scale_factor=self.scale_factor,
+                media_list=media_list, media_index=media_index,
+                navigate_callback=self._on_video_navigate)
             # 独立窗口没有父对象持有它，Python 侧必须保留强引用防止被回收
             self.video_player = player
             # 让截图窗口把手柄输入转发给播放器
@@ -7635,6 +7855,26 @@ class ScreenshotWindow(QDialog):
                 self.update_toolbar_button_highlight()
         except Exception as e:
             print(f"视频关闭后恢复截图窗口焦点失败: {e}")
+
+    def _on_video_navigate(self, index):
+        """播放器切换到图片项时，关闭播放器并打开该图片的全屏预览。"""
+        try:
+            if not (0 <= index < len(self.current_screenshots)):
+                return
+            item = self.current_screenshots[index]
+            # 若目标是视频（理论上由播放器内部换源处理），这里兜底继续播放
+            if _is_video_path(item[0]):
+                self.play_video(item[0])
+                return
+            self.preview_index = index
+            try:
+                if index < self.listWidget.count():
+                    self.listWidget.setCurrentRow(index)
+            except Exception:
+                pass
+            self.start_fullscreen_preview()
+        except Exception as e:
+            print(f"视频切换到图片失败: {e}")
 
     def start_fullscreen_preview(self):
         """显示当前选中图片的全屏预览对话框；视频则打开播放器"""
@@ -9882,6 +10122,16 @@ class GameSelector(QWidget):
             hwnd = int(self.winId())
             ctypes.windll.user32.ShowWindow(hwnd, 0) # 0=SW_HIDE
         self.resize(screen.width(), screen.height()) # 设置窗口大小为屏幕分辨率
+        # 分辨率/缩放变化时主动把全屏窗口同步到新屏幕几何：
+        # 否则 Windows 下不会自动调整无边框全屏窗口，子窗口（设置/游戏详情）也不会跟着变。
+        try:
+            _scr = QApplication.primaryScreen()
+            if _scr is not None:
+                _scr.geometryChanged.connect(self._on_screen_geometry_changed)
+                if hasattr(_scr, 'availableGeometryChanged'):
+                    _scr.availableGeometryChanged.connect(self._on_screen_geometry_changed)
+        except Exception:
+            pass
         # 调整窗口大小后立即更新背景覆盖层的几何信息
         if hasattr(self, 'background_overlay'):
             self.background_overlay.setGeometry(self.rect())
@@ -10980,6 +11230,19 @@ class GameSelector(QWidget):
                 button_pos.y() - self.game_name_label.height() - 20
             )
 
+    def _on_screen_geometry_changed(self, *args):
+        """分辨率/显示缩放变化时，把无边框全屏窗口同步到新屏幕几何。
+
+        Windows 不会自动调整已存在的无边框全屏窗口，这里主动 setGeometry，
+        由其 resizeEvent 统一更新缩放因子、布局和子窗口尺寸。
+        """
+        try:
+            scr = QApplication.primaryScreen()
+            if scr is not None:
+                self.setGeometry(scr.geometry())
+        except Exception:
+            pass
+
     def resizeEvent(self, event):
         """在窗口尺寸变化时更新依赖宽度的控件布局和位置。"""
         try:
@@ -11035,17 +11298,27 @@ class GameSelector(QWidget):
             except Exception:
                 pass
             
-            # 调整ScreenshotWindow的大小和位置（如果它存在）
+            # 同步截图（游戏详情）窗口尺寸：保留当前筛选/已加载内容，只改几何
             try:
-                if hasattr(self, 'screenshot_window') and self.screenshot_window.isVisible():
-                    # 先关闭旧窗口
-                    try:
-                        self.screenshot_window.close()
-                    except Exception:
-                        pass
-                    # 创建新窗口
-                    self.screenshot_window = ScreenshotWindow(self)
-                    self.screenshot_window.show()
+                sw = getattr(self, 'screenshot_window', None)
+                if sw is not None and sw.isVisible():
+                    sw.sync_geometry()
+            except RuntimeError:
+                self.screenshot_window = None
+            except Exception:
+                pass
+
+            # 同步设置窗口尺寸与位置（它用 setFixedSize，不会自动跟随主窗口）
+            try:
+                stw = getattr(self, 'settings_window', None)
+                if stw is not None and stw.isVisible():
+                    _sc = getattr(self, 'scale_factor', 1.0)
+                    stw.setFixedSize(int(self.width()), int(self.height() - int(80 * _sc)))
+                    stw.move(self.x(), self.y())
+                    if hasattr(stw, 'parent_window'):
+                        stw.parent_window = self
+            except RuntimeError:
+                self.settings_window = None
             except Exception:
                 pass
             try:
