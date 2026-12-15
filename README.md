@@ -142,13 +142,11 @@ Xbox全屏体验指南
 
 1.[下载python3.8.5-64bit](https://www.python.org/ftp/python/3.8.5/python-3.8.5-amd64.exe) 并安装（勾选PATH）
 
-2.下载任意ide（如微软商店的vs code）
+2.在终端输入如下指令安装依赖：
 
-3.在终端输入如下指令安装依赖：
+ ` pip install PyQt5 pygame Pillow pywin32 psutil pyautogui icoextract requests-i https://pypi.tuna.tsinghua.edu.cn/simple ` 
 
- ` pip install PyQt5 pygame Pillow pywin32 psutil pyautogui icoextract -i https://pypi.tuna.tsinghua.edu.cn/simple ` 
-
-4.下载dev分支中的.py文件运行即可
+3.下载dev分支中的.py文件运行即可
 
 <hr>
 
