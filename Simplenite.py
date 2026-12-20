@@ -27,7 +27,7 @@ import win32gui,win32process,psutil,win32api,win32ui,win32security,math
 from PyQt5.QtWidgets import QApplication, QListWidgetItem, QMainWindow, QMessageBox, QScroller, QSystemTrayIcon, QMenu , QVBoxLayout, QDialog, QGridLayout, QWidget, QPushButton, QLabel, QDesktopWidget, QHBoxLayout, QFileDialog, QSlider, QLineEdit, QProgressBar, QScrollArea, QFrame, QTabWidget, QStackedWidget, QTextEdit, QListWidget, QCheckBox, QSpinBox, QComboBox, QWidgetAction, QSizePolicy
 from PyQt5.QtGui import QPainter, QPen, QBrush, QFont, QPixmap, QIcon, QColor, QLinearGradient, QKeySequence, QImage, QPalette
 from PyQt5.QtCore import QDateTime, QSize, Qt, QThread, pyqtSignal, pyqtSlot, QTimer, QPoint, QProcess, QPropertyAnimation, QRect, QObject, QEasingCurve, QParallelAnimationGroup, QTranslator
-import subprocess, time, os,win32con, ctypes, re, win32com.client, ctypes, time, pyautogui
+import subprocess, time, os,win32con, ctypes, re, win32com.client, ctypes, time
 
 # 视频缩略图/播放支持（Xbox Game Bar 录屏 .mp4）
 try:
@@ -41,7 +41,7 @@ except Exception as _e:
 VIDEO_EXTS = (".mp4", ".mkv", ".mov", ".avi", ".webm")
 from ctypes import wintypes
 
-APP_VERSION = "0.98.1"
+APP_VERSION = "0.98.2"
 
 #& C:/Users/86150/AppData/Local/Programs/Python/Python38/python.exe -m PyInstaller --add-data "fav.ico;." --add-data '1.png;.' --add-data 'pssuspend64.exe;.' -w Simplenite.py -i '.\fav.ico' --uac-admin --noconfirm
 # 定义 Windows API 函数
@@ -182,6 +182,58 @@ def _sdl_err_str(sdl):
 def _get_ticks():
     """返回单调时钟毫秒数，替代 _get_ticks()"""
     return int(time.monotonic() * 1000)
+
+
+def _gamepad_checkbox_focus_qss(widget, scale=1.0):
+    """生成复选框的高对比度手柄焦点样式；原样式由调用方保存并在失焦时恢复。"""
+    base = getattr(widget, "_gamepad_focus_base_qss", None)
+    if base is None:
+        base = widget.styleSheet() or ""
+        try:
+            widget._gamepad_focus_base_qss = base
+        except Exception:
+            pass
+    try:
+        s = max(0.8, float(scale or 1.0))
+    except Exception:
+        s = 1.0
+    # 这些页面的复选框原样式多为“无选择器的裸 QSS”，不能直接拼到 QCheckBox 规则后，
+    # 否则 Qt 会丢弃整段样式。这里只提取字号/间距，其余在焦点态统一覆盖。
+    font_match = re.search(r"font-size\s*:\s*(\d+)\s*px", base or "")
+    font_size = int(font_match.group(1)) if font_match else max(12, int(round(16 * s)))
+    spacing_match = re.search(r"spacing\s*:\s*(\d+)\s*px", base or "")
+    spacing = int(spacing_match.group(1)) if spacing_match else max(6, int(round(8 * s)))
+    border = max(2, int(round(3 * s)))
+    radius = max(6, int(round(8 * s)))
+    pad_v = max(3, int(round(4 * s)))
+    pad_h = max(7, int(round(9 * s)))
+    indicator = max(20, int(round(24 * s)))
+    return f"""
+        QCheckBox {{
+            color: #ffffff;
+            background-color: #0b6d91;
+            border: {border}px solid #ffffff;
+            border-radius: {radius}px;
+            padding: {pad_v}px {pad_h}px;
+            font-size: {font_size}px;
+            font-weight: bold;
+            spacing: {spacing}px;
+        }}
+        QCheckBox::indicator {{
+            width: {indicator}px;
+            height: {indicator}px;
+        }}
+    """
+
+
+def _restore_gamepad_checkbox_focus_style(widget):
+    """恢复复选框进入手柄焦点前保存的样式。"""
+    base = getattr(widget, "_gamepad_focus_base_qss", None)
+    if base is not None:
+        try:
+            widget.setStyleSheet(base)
+        except Exception:
+            pass
 
 
 # 替代 _Clock()
@@ -364,8 +416,6 @@ sdl_gamepad = _SDLGamepadAPI()
 # ==================== SDL2 手柄后端结束 ====================
 
 
-pyautogui.FAILSAFE = False    # 禁用角落快速退出
-pyautogui.PAUSE = 0           # 禁用自动暂停，确保动作即时响应
 #确认你的sunshine安装目录
 def get_app_install_path():
     app_name = "sunshine"
@@ -509,12 +559,16 @@ load_language_from_config()
 # ========== config.ini 结束 ==========
 
 _wsh_shell = None
-def get_target_path(lnk_file):
+def get_shortcut_info(lnk_file):
     global _wsh_shell
     if _wsh_shell is None:
         _wsh_shell = win32com.client.Dispatch("WScript.Shell")
     shortcut = _wsh_shell.CreateShortCut(lnk_file)
-    return shortcut.TargetPath
+    return shortcut.TargetPath, shortcut.WorkingDirectory
+
+
+def get_target_path(lnk_file):
+    return get_shortcut_info(lnk_file)[0]
 
 def load_apps():
     """加载有效的应用程序列表"""
@@ -577,13 +631,16 @@ def load_apps():
             # 如果cmd是快捷方式路径（.lnk）
             if cmd.lower().endswith('.lnk'):
                 try:
-                    target_path = get_target_path(cmd)
-                    valid_apps.append({"name": app["name"], "path": target_path})#os.path.splitext(file_name)[0]；file_name = os.path.basename(full_path)
+                    target_path, shortcut_work_dir = get_shortcut_info(cmd)
+                    work_dir = shortcut_work_dir or os.path.dirname(target_path or '')
+                    valid_apps.append({"name": app["name"], "path": target_path,
+                                       "work_dir": work_dir})
                 except Exception as e:
                     print(f"无法解析快捷方式 {cmd}：{e}")
             # 如果cmd是.exe文件路径
             elif cmd.lower().endswith('.exe'):
-                valid_apps.append({"name": app["name"], "path": cmd})
+                valid_apps.append({"name": app["name"], "path": cmd,
+                                   "work_dir": os.path.dirname(cmd)})
         if "last_played" in settings:
             if app["name"] not in settings["last_played"]:
                 settings["last_played"].insert(0, app["name"])
@@ -593,7 +650,11 @@ def load_apps():
     if "custom_valid_apps" in settings:
         for item in settings["custom_valid_apps"]:
             if "name" in item and "path" in item:
-                valid_apps.append({"name": item["name"], "path": item["path"]})
+                valid_apps.append({
+                    "name": item["name"],
+                    "path": item["path"],
+                    "work_dir": item.get("work_dir") or os.path.dirname(item["path"]),
+                })
     #print(f"已加载 {valid_apps} 个有效应用程序")
 load_apps()
 
@@ -2077,7 +2138,7 @@ class VideoPlayerDialog(QDialog):
             QLabel {{ color: white; font-size: {int(13*sc)}px; padding: 0 {int(6*sc)}px; }}
             QSlider::groove:horizontal {{ height: {int(4*sc)}px; background: rgba(255,255,255,80); border-radius: 2px; }}
             QSlider::handle:horizontal {{ background: white; width: {int(12*sc)}px; margin: -{int(5*sc)}px 0; border-radius: {int(6*sc)}px; }}
-            QSlider::sub-page:horizontal {{ background: #4a9eff; border-radius: 2px; }}
+            QSlider::sub-page:horizontal {{ background: #25ade7; border-radius: 2px; }}
         """)
         bar_lay = QHBoxLayout(self._ctrl_bar)
         bar_lay.setContentsMargins(int(12*sc), int(6*sc), int(12*sc), int(6*sc))
@@ -2412,7 +2473,7 @@ class ScreenshotScannerThread(QThread):
     扫描顺序：
       1. Windows 内置 Win+Alt+PrtScrn / Win+Alt+R 生成的系统截图/录屏
          （~\\Videos\\Captures、XboxGamingOverlay 的 GameDVR 临时目录等）
-      2. 兼容：旧的 ./screenshot/{game}/ 目录（pyautogui 截图遗留）
+      2. 兼容：旧的 ./screenshot/{game}/ 目录（早期截图功能遗留）
 
     输出结构保持不变： [(path, game_name, mtime), ...]
     """
@@ -2523,7 +2584,7 @@ class ScreenshotScannerThread(QThread):
             except Exception as e:
                 print(f"扫描 Xbox 截图目录 {d} 失败: {e}")
 
-        # ---------- 2) 兼容：旧 pyautogui 截图目录 ----------
+        # ---------- 2) 兼容：旧版本地截图目录 ----------
         legacy_dir = os.path.join(program_directory, "screenshot")
         if self.running and os.path.isdir(legacy_dir):
             try:
@@ -2969,7 +3030,7 @@ def mao_prompt_user_select_folder_for_var(varname, suggested_folder=None, parent
     if suggested_folder:
         sugg = QLabel(f"远端备份候选存档目录：{suggested_folder}")
         sugg.setWordWrap(True)
-        sugg.setStyleSheet("color: #00bfff; font-size: 16px;")
+        sugg.setStyleSheet("color: #25ade7; font-size: 16px;")
         layout.addWidget(sugg)
     btn_row = QHBoxLayout()
     btn_row.setSpacing(8)
@@ -3021,7 +3082,7 @@ def mao_prompt_user_select_folder_for_var(varname, suggested_folder=None, parent
         pl = QVBoxLayout(proc_dlg)
         pl.setContentsMargins(16, 16, 16, 16)
         lw = QListWidget(proc_dlg)
-        lw.setStyleSheet("QListWidget { color: white; background-color: #2b2b2b; border-radius: 8px; } QListWidget::item { padding: 8px; } QListWidget::item:selected { background-color: #93ffff; color: #222; }")
+        lw.setStyleSheet("QListWidget { color: white; background-color: #2b2b2b; border-radius: 8px; } QListWidget::item { padding: 8px; } QListWidget::item:selected { background-color: #25ade7; color: #222; }")
         if not proc_list:
             lw.addItem("没有检测到可用进程")
         else:
@@ -3727,7 +3788,7 @@ class BackupProgressDialog(QWidget):
         layout.setContentsMargins(int(16 * scale_factor), int(16 * scale_factor), int(16 * scale_factor), int(16 * scale_factor))
         layout.setSpacing(int(10 * scale_factor))
         self.title_label = QLabel(title)
-        self.title_label.setStyleSheet("color: #00bfff; font-size: 22px; border: none; background: transparent;")
+        self.title_label.setStyleSheet("color: #25ade7; font-size: 22px; border: none; background: transparent;")
         layout.addWidget(self.title_label)
         self.text_edit = QTextEdit()
         self.text_edit.setReadOnly(True)
@@ -3872,7 +3933,7 @@ class BackupProgressDialog(QWidget):
         if success:
             self.append_log("\n操作已完成。")
             try:
-                self.title_label.setStyleSheet("color: #00bfff; font-size: 22px; border: none; background: transparent;")
+                self.title_label.setStyleSheet("color: #25ade7; font-size: 22px; border: none; background: transparent;")
             except Exception:
                 pass
         else:
@@ -3964,7 +4025,7 @@ class CloudBackupIslandWidget(QWidget):
         self.progress_bar.setTextVisible(False)
         self.progress_bar.setStyleSheet("""
             QProgressBar { background-color: #3a3a3a; border: none; border-radius: 3px; }
-            QProgressBar::chunk { background-color: #00bfff; border-radius: 3px; }
+            QProgressBar::chunk { background-color: #25ade7; border-radius: 3px; }
         """)
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)
@@ -4077,7 +4138,7 @@ class CloudBackupIslandWidget(QWidget):
         else:
             self.progress_bar.setStyleSheet("""
                 QProgressBar { background-color: #3a3a3a; border: none; border-radius: 3px; }
-                QProgressBar::chunk { background-color: #00bfff; border-radius: 3px; }
+                QProgressBar::chunk { background-color: #25ade7; border-radius: 3px; }
             """)
             self.title_label.setStyleSheet("color: #ffffff; font-size: 18px; background: transparent; border: none; font-weight: bold;")
 
@@ -4327,11 +4388,11 @@ class WebdavConfigWidget(QWidget):
         form.addRow(self._row_label("用户名:"), self.user_edit)
         form.addRow(self._row_label("密码:"), self.pass_edit)
         layout.addLayout(form)
-        link = QLabel('已通过测试的网盘：<a href="https://www.jianguoyun.com/" style="color:#00bfff;">坚果云</a>')
+        link = QLabel('已通过测试的网盘：<a href="https://www.jianguoyun.com/" style="color:#25ade7;">坚果云</a>')
         link.setOpenExternalLinks(True)
         link.setStyleSheet(f"color:#999; font-size:{int(15 * scale_factor)}px;")
         layout.addWidget(link)
-        eb = QLabel('还原时会将本机原存档压缩至 /extra_backup 目录，<a href="#" style="color:#00bfff;">点击打开该目录</a>')
+        eb = QLabel('还原时会将本机原存档压缩至 /extra_backup 目录，<a href="#" style="color:#25ade7;">点击打开该目录</a>')
         eb.setOpenExternalLinks(False)
         eb.setTextInteractionFlags(Qt.TextBrowserInteraction)
         eb.linkActivated.connect(self._open_extra_backup)
@@ -4519,7 +4580,7 @@ class CloudBackupWindow(QDialog):
                 padding: {int(6 * s)}px;
             }}
             QListWidget::item {{ padding: {int(8 * s)}px; border-radius: 4px; }}
-            QListWidget::item:selected {{ background-color: #93ffff; color: #222; }}
+            QListWidget::item:selected {{ background-color: #25ade7; color: #222; }}
             QListWidget::item:hover {{ background-color: #333; }}
             QLabel {{ color: #ddd; font-size: {int(16 * s)}px; }}
             QPushButton {{
@@ -4572,7 +4633,7 @@ class CloudBackupWindow(QDialog):
         # 标题行
         title_row = QHBoxLayout()
         title = QLabel(self.tr("云端存档"))
-        title.setStyleSheet(f"color: #00bfff; font-size: {int(26 * s)}px; border: none; background: transparent;")
+        title.setStyleSheet(f"color: #25ade7; font-size: {int(26 * s)}px; border: none; background: transparent;")
         title_row.addWidget(title)
         title_row.addStretch()
         close_btn = QPushButton("✕")
@@ -4624,7 +4685,7 @@ class CloudBackupWindow(QDialog):
         return f"""
             QListWidget {{ color: #ddd; background-color: #1c1c1c; border: 1px solid #444; border-radius: 6px; padding: {int(6 * s)}px; }}
             QListWidget::item {{ padding: {int(8 * s)}px; border-radius: 4px; }}
-            QListWidget::item:selected {{ background-color: #93ffff; color: #222; }}
+            QListWidget::item:selected {{ background-color: #25ade7; color: #222; }}
             QListWidget::item:hover {{ background-color: #333; }}
         """
 
@@ -5256,7 +5317,7 @@ class CloudBackupWindow(QDialog):
         v.setContentsMargins(20, 20, 20, 20)
         v.setSpacing(10)
         title = QLabel(self.tr("WebDAV 配置"))
-        title.setStyleSheet(f"color:#00bfff; font-size:{int(20 * s)}px; border:none; background:transparent;")
+        title.setStyleSheet(f"color:#25ade7; font-size:{int(20 * s)}px; border:none; background:transparent;")
         v.addWidget(title)
         w = WebdavConfigWidget(scale_factor=s, parent=dlg)
         v.addWidget(w)
@@ -5377,6 +5438,15 @@ class CloudBackupWindow(QDialog):
                 btns.append(child)
         return btns
 
+    def _cbw_current_controls(self):
+        """当前 tab 行内可被手柄聚焦的按钮和复选框（按布局/操作顺序）。"""
+        controls = self._cbw_current_buttons()
+        if self.tabs.currentIndex() == 1:
+            cb = getattr(self, "users_only_cb", None)
+            if cb is not None and cb.isVisible() and cb.isEnabled() and cb not in controls:
+                controls.append(cb)
+        return controls
+
     def _cbw_bottom_buttons(self):
         return [b for b in (self.backup_btn, self.config_btn) if b.isVisible() and b.isEnabled()]
 
@@ -5386,16 +5456,16 @@ class CloudBackupWindow(QDialog):
         return f"""
             QListWidget {{ color: #ddd; background-color: #1c1c1c; border: 1px solid #444; border-radius: 6px; padding: {int(6 * s)}px; }}
             QListWidget::item {{ padding: {int(8 * s)}px; border-radius: 4px; }}
-            QListWidget::item:selected {{ background-color: #93ffff; color: #222; }}
+            QListWidget::item:selected {{ background-color: #25ade7; color: #222; }}
             QListWidget::item:hover {{ background-color: #333; }}
         """
 
     def _cbw_list_focus_qss(self):
         s = self.scale_factor
         return f"""
-            QListWidget {{ color: #ddd; background-color: #222a2d; border: 3px solid #00e5ff; border-radius: 8px; padding: {int(6 * s)}px; outline: 2px solid white; outline-offset: -5px; }}
+            QListWidget {{ color: #ddd; background-color: #222a2d; border: 3px solid #25ade7; border-radius: 8px; padding: {int(6 * s)}px; outline: 2px solid white; outline-offset: -5px; }}
             QListWidget::item {{ padding: {int(8 * s)}px; border-radius: 4px; }}
-            QListWidget::item:selected {{ background-color: #93ffff; color: #111; }}
+            QListWidget::item:selected {{ background-color: #25ade7; color: #111; }}
             QListWidget::item:hover {{ background-color: #333; }}
         """
 
@@ -5417,7 +5487,7 @@ class CloudBackupWindow(QDialog):
         # 边框颜色变化 + 白色外描边；几何属性（border-width/padding/radius）与默认态完全一致
         return (
             f"QPushButton {{ background-color: {bg}; color: white;"
-            f" border: 2px solid #00e5ff; border-radius: 8px;"
+            f" border: 2px solid #25ade7; border-radius: 8px;"
             f" padding: 2px 6px; font-size: {int(15 * s)}px; font-weight: bold;"
             f" outline: 2px solid white; outline-offset: -6px; }}"
             f" QPushButton:hover {{ background-color: {'#45a049' if accent else '#555'}; }}"
@@ -5441,6 +5511,8 @@ class CloudBackupWindow(QDialog):
                     b.setStyleSheet(b._cbw_orig_qss)
                 else:
                     b.setStyleSheet(self._cbw_btn_default_qss(self._cbw_accent_for(b)))
+            for cb in page.findChildren(QCheckBox):
+                _restore_gamepad_checkbox_focus_style(cb)
         # 底部按钮
         for b in self._cbw_bottom_buttons_all():
             if hasattr(b, '_cbw_orig_qss'):
@@ -5494,7 +5566,7 @@ class CloudBackupWindow(QDialog):
         s = self.scale_factor
         # Tab 条默认样式 / 聚焦态样式
         if self._cbw_focus == "tabs":
-            # 焦点落在 tab 栏：选中 tab 显示 cyan 边框 + 白外描边，未选中 tab 浅色边框提示可切
+            # 焦点落在 tab 栏：选中 tab 显示深蓝色边框 + 白外描边，未选中 tab 浅色边框提示可切
             self.tabs.setStyleSheet(f"""
                 QTabBar::tab {{
                     background-color: #333; color: #ccc;
@@ -5503,14 +5575,14 @@ class CloudBackupWindow(QDialog):
                 }}
                 QTabBar::tab:selected {{
                     background-color: #245A71; color: white; font-weight: bold;
-                    border: 2px solid #00e5ff;
+                    border: 2px solid #25ade7;
                     outline: 2px solid white; outline-offset: -5px;
                 }}
             """)
         else:
             self.tabs.setStyleSheet(f"""
                 QTabBar::tab {{ background-color: #333; color: #ccc; padding: {int(8 * s)}px {int(18 * s)}px; font-size: {int(16 * s)}px; border-radius: 6px; }}
-                QTabBar::tab:selected {{ background-color: #2E7D9B; color: white; border: 2px solid #00e5ff; outline: 1px solid white; outline-offset: -4px; }}
+                QTabBar::tab:selected {{ background-color: #2E7D9B; color: white; border: 2px solid #25ade7; outline: 1px solid white; outline-offset: -4px; }}
             """)
         # 区域焦点
         if self._cbw_focus == "list":
@@ -5518,17 +5590,22 @@ class CloudBackupWindow(QDialog):
             if lst is not None:
                 lst.setStyleSheet(self._cbw_list_focus_qss())
         elif self._cbw_focus in ("buttons", "bottom"):
-            btns = self._cbw_current_buttons() if self._cbw_focus == "buttons" else self._cbw_bottom_buttons()
-            if btns and 0 <= self._cbw_btn_index < len(btns):
-                b = btns[self._cbw_btn_index]
-                b.setStyleSheet(self._cbw_btn_focus_qss(self._cbw_accent_for(b)))
+            controls = self._cbw_current_controls() if self._cbw_focus == "buttons" else self._cbw_bottom_buttons()
+            if controls and not (0 <= self._cbw_btn_index < len(controls)):
+                self._cbw_btn_index = 0
+            if controls and 0 <= self._cbw_btn_index < len(controls):
+                control = controls[self._cbw_btn_index]
+                if isinstance(control, QCheckBox):
+                    control.setStyleSheet(_gamepad_checkbox_focus_qss(control, self.scale_factor))
+                else:
+                    control.setStyleSheet(self._cbw_btn_focus_qss(self._cbw_accent_for(control)))
                 try:
-                    b.setFocus()
+                    control.setFocus()
                 except Exception:
                     pass
 
     def _cbw_update_list_visual(self, lst):
-        # 使用 QListWidget 原生选中态作为高亮（样式表已设置 cyan 背景）
+        # 使用 QListWidget 原生选中态作为高亮（样式表已设置深蓝色背景）
         try:
             item = lst.currentItem()
             if item is not None:
@@ -5565,7 +5642,7 @@ class CloudBackupWindow(QDialog):
                 self.tabs.setCurrentIndex((tab_idx + step) % tab_count)
                 self._cbw_btn_index = 0
             elif self._cbw_focus == "buttons":
-                btns = self._cbw_current_buttons()
+                btns = self._cbw_current_controls()
                 if btns:
                     new_idx = self._cbw_btn_index + step
                     if new_idx < 0:
@@ -5584,7 +5661,7 @@ class CloudBackupWindow(QDialog):
                     new_idx = self._cbw_btn_index + step
                     if new_idx < 0:
                         self._cbw_focus = "buttons"
-                        tab_btns = self._cbw_current_buttons()
+                        tab_btns = self._cbw_current_controls()
                         self._cbw_btn_index = 0 if not tab_btns else max(0, len(tab_btns) - 1)
                     else:
                         self._cbw_btn_index = new_idx % len(btns)
@@ -5612,7 +5689,7 @@ class CloudBackupWindow(QDialog):
                 self._cbw_focus = "list"
             elif self._cbw_focus == "bottom":
                 self._cbw_focus = "buttons"
-                btns = self._cbw_current_buttons()
+                btns = self._cbw_current_controls()
                 self._cbw_btn_index = 0 if not btns else min(self._cbw_btn_index, max(0, len(btns) - 1))
             elif self._cbw_focus == "tabs":
                 pass  # tabs 已经是最上
@@ -5669,7 +5746,7 @@ class CloudBackupWindow(QDialog):
                     except Exception:
                         pass
             elif self._cbw_focus == "buttons":
-                btns = self._cbw_current_buttons()
+                btns = self._cbw_current_controls()
                 if btns and 0 <= self._cbw_btn_index < len(btns):
                     btns[self._cbw_btn_index].click()
             elif self._cbw_focus == "bottom":
@@ -5745,8 +5822,24 @@ class _MOUSEINPUT(ctypes.Structure):
                 ("dwExtraInfo", ctypes.POINTER(ctypes.c_ulong))]
 
 
+class _KEYBDINPUT(ctypes.Structure):
+    _fields_ = [("wVk", wintypes.WORD),
+                ("wScan", wintypes.WORD),
+                ("dwFlags", wintypes.DWORD),
+                ("time", wintypes.DWORD),
+                ("dwExtraInfo", ctypes.c_void_p)]
+
+
+class _HARDWAREINPUT(ctypes.Structure):
+    _fields_ = [("uMsg", wintypes.DWORD),
+                ("wParamL", wintypes.WORD),
+                ("wParamH", wintypes.WORD)]
+
+
 class _INPUT_UNION(ctypes.Union):
-    _fields_ = [("mi", _MOUSEINPUT)]
+    _fields_ = [("mi", _MOUSEINPUT),
+                ("ki", _KEYBDINPUT),
+                ("hi", _HARDWAREINPUT)]
 
 
 class _INPUT(ctypes.Structure):
@@ -5842,6 +5935,1146 @@ class _ToastOverlay(QDialog):
         QTimer.singleShot(1800, self.close)
 
 
+GAMEPAD_ACTION_LABELS = {
+    'A': 'A / Cross', 'B': 'B / Circle', 'X': 'X / Square', 'Y': 'Y / Triangle',
+    'LB': 'LB 左肩键', 'RB': 'RB 右肩键', 'LT': 'LT 左扳机', 'RT': 'RT 右扳机',
+    'BACK': 'Back / View', 'START': 'Start / Menu', 'GUIDE': 'Guide / Xbox',
+    'LS': '左摇杆按下', 'RS': '右摇杆按下',
+    'DPAD_UP': '十字键上', 'DPAD_DOWN': '十字键下',
+    'DPAD_LEFT': '十字键左', 'DPAD_RIGHT': '十字键右',
+    'L_UP': '左摇杆上', 'L_DOWN': '左摇杆下',
+    'L_LEFT': '左摇杆左', 'L_RIGHT': '左摇杆右',
+    'R_UP': '右摇杆上', 'R_DOWN': '右摇杆下',
+    'R_LEFT': '右摇杆左', 'R_RIGHT': '右摇杆右',
+}
+
+DEFAULT_GAMEPAD_KEYBOARD_MAPPING = {
+    'L_UP': 'w', 'L_DOWN': 's', 'L_LEFT': 'a', 'L_RIGHT': 'd',
+    'DPAD_UP': 'up', 'DPAD_DOWN': 'down', 'DPAD_LEFT': 'left', 'DPAD_RIGHT': 'right',
+    'A': 'space', 'B': 'esc', 'X': 'e', 'Y': 'q',
+    'BACK': 'tab', 'START': 'enter',
+}
+
+# 控件位置使用统一的 900×500 设计坐标，窗口缩放时等比调整。
+GAMEPAD_CONTROL_RECTS = [
+    ('LT', 'LT', 170, 12, 110, 36), ('RT', 'RT', 620, 12, 110, 36),
+    ('LB', 'LB', 160, 55, 130, 38), ('RB', 'RB', 610, 55, 130, 38),
+    ('L_UP', 'LS ↑', 215, 108, 70, 42), ('L_DOWN', 'LS ↓', 215, 222, 70, 42),
+    ('L_LEFT', 'LS ←', 135, 165, 70, 42), ('L_RIGHT', 'LS →', 295, 165, 70, 42),
+    ('LS', 'LS', 215, 165, 70, 42),
+    ('BACK', 'VIEW', 395, 145, 75, 42), ('START', 'MENU', 480, 145, 75, 42),
+    ('GUIDE', 'Xbox', 437, 200, 75, 42),
+    ('Y', 'Y', 690, 108, 70, 55), ('X', 'X', 615, 175, 70, 55),
+    ('B', 'B', 765, 175, 70, 55), ('A', 'A', 690, 242, 70, 55),
+    ('DPAD_UP', '↑', 170, 280, 60, 40), ('DPAD_DOWN', '↓', 170, 370, 60, 40),
+    ('DPAD_LEFT', '←', 100, 325, 60, 40), ('DPAD_RIGHT', '→', 240, 325, 60, 40),
+    ('R_UP', 'RS ↑', 475, 280, 70, 42), ('R_DOWN', 'RS ↓', 475, 408, 70, 42),
+    ('R_LEFT', 'RS ←', 395, 345, 70, 42), ('R_RIGHT', 'RS →', 555, 345, 70, 42),
+    ('RS', 'RS', 475, 345, 70, 42),
+]
+
+
+def _gamepad_key_display(key_name):
+    if not key_name:
+        return '—'
+    names = {
+        'esc': 'Esc', 'space': 'Space', 'enter': 'Enter', 'tab': 'Tab',
+        'up': 'Up', 'down': 'Down', 'left': 'Left', 'right': 'Right',
+        'backspace': 'Backspace', 'delete': 'Delete', 'pageup': 'PgUp',
+        'pagedown': 'PgDn', 'capslock': 'Caps', 'numlock': 'NumLock',
+        'scrolllock': 'ScrollLock', 'printscreen': 'PrtSc',
+        'winleft': 'Win', 'winright': 'Win',
+    }
+    names.update(MOUSE_INPUT_LABELS)
+    return names.get(key_name, key_name.upper() if len(key_name) == 1 else key_name.capitalize())
+
+
+MOUSE_BUTTON_INPUTS = {
+    'mouse_left': 'left', 'mouse_right': 'right', 'mouse_middle': 'middle',
+}
+MOUSE_SCROLL_INPUTS = {'mouse_scroll_up': 1, 'mouse_scroll_down': -1}
+MOUSE_INPUT_LABELS = {
+    'mouse_left': '鼠标左键', 'mouse_right': '鼠标右键', 'mouse_middle': '鼠标中键',
+    'mouse_scroll_up': '滚轮向上', 'mouse_scroll_down': '滚轮向下',
+}
+
+# Windows 原生输入注入：
+# 1) 键盘使用硬件扫描码 + SendInput，DirectInput/Raw Input 游戏比 keybd_event(VK) 更容易识别；
+# 2) 游戏视角和主页手柄鼠标模拟均使用 MOUSEEVENTF_MOVE 相对位移；
+# 3) 光标位置读取和绝对定位使用 GetCursorPos/SetCursorPos。
+_MAPPING_INPUT_MOUSE = 0
+_MAPPING_INPUT_KEYBOARD = 1
+_MAPPING_KEYEVENTF_EXTENDEDKEY = 0x0001
+_MAPPING_KEYEVENTF_KEYUP = 0x0002
+_MAPPING_KEYEVENTF_SCANCODE = 0x0008
+_MAPPING_MOUSEEVENTF_MOVE = 0x0001
+_MAPPING_MOUSEEVENTF_LEFTDOWN = 0x0002
+_MAPPING_MOUSEEVENTF_LEFTUP = 0x0004
+_MAPPING_MOUSEEVENTF_RIGHTDOWN = 0x0008
+_MAPPING_MOUSEEVENTF_RIGHTUP = 0x0010
+_MAPPING_MOUSEEVENTF_MIDDLEDOWN = 0x0020
+_MAPPING_MOUSEEVENTF_MIDDLEUP = 0x0040
+_MAPPING_MOUSEEVENTF_WHEEL = 0x0800
+_MAPPING_MOUSEEVENTF_MOVE_NOCOALESCE = 0x2000
+_MAPPING_WHEEL_DELTA = 120
+
+_mapping_user32 = ctypes.WinDLL('user32', use_last_error=True)
+try:
+    _mapping_user32.SendInput.argtypes = [wintypes.UINT, ctypes.POINTER(_INPUT), ctypes.c_int]
+    _mapping_user32.SendInput.restype = wintypes.UINT
+    _mapping_user32.MapVirtualKeyW.argtypes = [wintypes.UINT, wintypes.UINT]
+    _mapping_user32.MapVirtualKeyW.restype = wintypes.UINT
+    _mapping_user32.VkKeyScanW.argtypes = [wintypes.WCHAR]
+    _mapping_user32.VkKeyScanW.restype = ctypes.c_short
+    _mapping_user32.GetSystemMetrics.argtypes = [ctypes.c_int]
+    _mapping_user32.GetSystemMetrics.restype = ctypes.c_int
+    _mapping_user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
+    _mapping_user32.GetCursorPos.restype = wintypes.BOOL
+    _mapping_user32.SetCursorPos.argtypes = [ctypes.c_int, ctypes.c_int]
+    _mapping_user32.SetCursorPos.restype = wintypes.BOOL
+except Exception:
+    pass
+
+# 这些虚拟键对应的扫描码需要附加 E0 扩展键标志。
+_MAPPING_EXTENDED_VKS = {
+    0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28,  # PgUp/PgDn/Home/End/方向键
+    0x2D, 0x2E,                                      # Insert/Delete
+    0x5B, 0x5C, 0x5D,                                # Win 左/右、应用菜单
+    0xA3, 0xA5,                                      # 右 Ctrl/右 Alt
+    0x6F,                                            # 小键盘除号
+}
+
+# MapVirtualKey 对个别特殊键会给出非标准/组合键扫描码，这里使用键盘硬件 Set 1 扫描码修正。
+_MAPPING_SCAN_OVERRIDES = {
+    0x2C: (0x37, True),  # Print Screen: E0 37
+}
+
+
+def _mapping_send_input(input_struct):
+    try:
+        sent = _mapping_user32.SendInput(1, ctypes.byref(input_struct), ctypes.sizeof(_INPUT))
+        return int(sent) == 1
+    except Exception:
+        return False
+
+
+_NATIVE_NAMED_VIRTUAL_KEYS = {
+    'backspace': 0x08, 'bs': 0x08, '\b': 0x08,
+    'tab': 0x09, '\t': 0x09,
+    'clear': 0x0C,
+    'enter': 0x0D, 'return': 0x0D, '\n': 0x0D, '\r': 0x0D,
+    'shift': 0x10,
+    'ctrl': 0x11, 'control': 0x11,
+    'alt': 0x12,
+    'pause': 0x13,
+    'capslock': 0x14, 'capital': 0x14,
+    'kana': 0x15, 'hanguel': 0x15, 'hangul': 0x15,
+    'junja': 0x17, 'final': 0x18,
+    'hanja': 0x19, 'kanji': 0x19,
+    'esc': 0x1B, 'escape': 0x1B,
+    'convert': 0x1C, 'nonconvert': 0x1D,
+    'accept': 0x1E, 'modechange': 0x1F,
+    'space': 0x20, ' ': 0x20,
+    'pageup': 0x21, 'pgup': 0x21,
+    'pagedown': 0x22, 'pgdn': 0x22,
+    'end': 0x23, 'home': 0x24,
+    'left': 0x25, 'up': 0x26, 'right': 0x27, 'down': 0x28,
+    'select': 0x29, 'print': 0x2A, 'execute': 0x2B,
+    'printscreen': 0x2C, 'prtsc': 0x2C, 'prtscr': 0x2C,
+    'prntscrn': 0x2C, 'snapshot': 0x2C, 'sysrq': 0x2C,
+    'insert': 0x2D, 'ins': 0x2D,
+    'delete': 0x2E, 'del': 0x2E,
+    'help': 0x2F,
+    'win': 0x5B, 'winleft': 0x5B, 'super': 0x5B, 'meta': 0x5B,
+    'winright': 0x5C,
+    'apps': 0x5D, 'contextmenu': 0x5D,
+    'sleep': 0x5F,
+    'num0': 0x60, 'num1': 0x61, 'num2': 0x62, 'num3': 0x63, 'num4': 0x64,
+    'num5': 0x65, 'num6': 0x66, 'num7': 0x67, 'num8': 0x68, 'num9': 0x69,
+    'multiply': 0x6A, 'add': 0x6B, 'separator': 0x6C,
+    'subtract': 0x6D, 'decimal': 0x6E, 'divide': 0x6F,
+    'numlock': 0x90, 'scrolllock': 0x91,
+    'shiftleft': 0xA0, 'shiftright': 0xA1,
+    'ctrlleft': 0xA2, 'ctrlright': 0xA3,
+    'altleft': 0xA4, 'altright': 0xA5,
+    'browserback': 0xA6, 'browserforward': 0xA7,
+    'browserrefresh': 0xA8, 'browserstop': 0xA9,
+    'browsersearch': 0xAA, 'browserfavorites': 0xAB, 'browserhome': 0xAC,
+    'volumemute': 0xAD, 'volumedown': 0xAE, 'volumeup': 0xAF,
+    'nexttrack': 0xB0, 'prevtrack': 0xB1, 'stop': 0xB2, 'playpause': 0xB3,
+    'launchmail': 0xB4, 'launchmediaselect': 0xB5,
+    'launchapp1': 0xB6, 'launchapp2': 0xB7,
+}
+for _function_index in range(1, 25):
+    _NATIVE_NAMED_VIRTUAL_KEYS['f%d' % _function_index] = 0x70 + _function_index - 1
+
+
+def _mapping_key_virtual_key(key_name):
+    if key_name is None:
+        return None
+    key_name = str(key_name).lower()
+    if not key_name:
+        return None
+    mapped = _NATIVE_NAMED_VIRTUAL_KEYS.get(key_name)
+    if mapped is not None:
+        return int(mapped)
+    if len(key_name) == 1:
+        try:
+            scanned = int(_mapping_user32.VkKeyScanW(key_name))
+            if scanned != -1 and scanned != 0xFFFF:
+                # 映射配置保存物理键名；只取低字节，避免把符号键误编码成 Shift+键。
+                return scanned & 0xFF
+        except Exception:
+            pass
+    return None
+
+
+def _send_mapped_keyboard_event(key_name, key_up=False):
+    vk_code = _mapping_key_virtual_key(key_name)
+    if vk_code is None:
+        return False
+
+    scan_override = _MAPPING_SCAN_OVERRIDES.get(vk_code)
+    if scan_override is not None:
+        scan_code = int(scan_override[0])
+        scan_extended = bool(scan_override[1])
+    else:
+        scan_code = int(_mapping_user32.MapVirtualKeyW(vk_code, 0))
+        scan_extended = vk_code in _MAPPING_EXTENDED_VKS
+    flags = _MAPPING_KEYEVENTF_KEYUP if key_up else 0
+    if scan_extended:
+        flags |= _MAPPING_KEYEVENTF_EXTENDEDKEY
+
+    if scan_code:
+        flags |= _MAPPING_KEYEVENTF_SCANCODE
+        keyboard_input = _KEYBDINPUT(0, scan_code & 0xFF, flags, 0, None)
+    else:
+        # Pause 等极少数键 MapVirtualKey 基础映射返回 0，退回虚拟键注入。
+        keyboard_input = _KEYBDINPUT(vk_code, 0, flags, 0, None)
+
+    input_struct = _INPUT(_MAPPING_INPUT_KEYBOARD, _INPUT_UNION(ki=keyboard_input))
+    return _mapping_send_input(input_struct)
+
+
+def _native_key_down(key_name):
+    return _send_mapped_keyboard_event(key_name, key_up=False)
+
+
+def _native_key_up(key_name):
+    return _send_mapped_keyboard_event(key_name, key_up=True)
+
+
+def _native_press(key_name):
+    pressed = _native_key_down(key_name)
+    released = _native_key_up(key_name)
+    return bool(pressed and released)
+
+
+def _native_hotkey(*key_names):
+    keys = [key for key in key_names if key is not None]
+    if not keys:
+        return False
+    if len(keys) == 1:
+        return _native_press(keys[0])
+
+    pressed_keys = []
+    all_sent = True
+    try:
+        for key_name in keys:
+            if _native_key_down(key_name):
+                pressed_keys.append(key_name)
+            else:
+                all_sent = False
+                break
+    finally:
+        for key_name in reversed(pressed_keys):
+            _native_key_up(key_name)
+    return all_sent and len(pressed_keys) == len(keys)
+
+
+def _send_native_mouse_button(button, key_up=False):
+    button = str(button or '').lower()
+    if button == 'left':
+        flags = _MAPPING_MOUSEEVENTF_LEFTUP if key_up else _MAPPING_MOUSEEVENTF_LEFTDOWN
+    elif button == 'right':
+        flags = _MAPPING_MOUSEEVENTF_RIGHTUP if key_up else _MAPPING_MOUSEEVENTF_RIGHTDOWN
+    elif button == 'middle':
+        flags = _MAPPING_MOUSEEVENTF_MIDDLEUP if key_up else _MAPPING_MOUSEEVENTF_MIDDLEDOWN
+    else:
+        return False
+
+    extra = ctypes.c_ulong(0)
+    mouse_input = _MOUSEINPUT(0, 0, 0, flags, 0, ctypes.pointer(extra))
+    input_struct = _INPUT(_MAPPING_INPUT_MOUSE, _INPUT_UNION(mi=mouse_input))
+    return _mapping_send_input(input_struct)
+
+
+def _send_mapped_mouse_button_event(input_name, key_up=False):
+    button = MOUSE_BUTTON_INPUTS.get(input_name)
+    if not button:
+        return False
+    return _send_native_mouse_button(button, key_up=key_up)
+
+
+def _native_mouse_down(button='left'):
+    return _send_native_mouse_button(button, key_up=False)
+
+
+def _native_mouse_up(button='left'):
+    return _send_native_mouse_button(button, key_up=True)
+
+
+def _native_click(button='left', x=None, y=None):
+    if x is not None and y is not None:
+        _native_move_to(x, y)
+    pressed = _native_mouse_down(button)
+    released = _native_mouse_up(button)
+    return bool(pressed and released)
+
+
+def _native_right_click(x=None, y=None):
+    return _native_click('right', x, y)
+
+
+def _send_native_wheel_delta(wheel_delta):
+    wheel_delta = int(round(float(wheel_delta)))
+    if wheel_delta == 0:
+        return True
+    extra = ctypes.c_ulong(0)
+    mouse_input = _MOUSEINPUT(0, 0, wheel_delta,
+                             _MAPPING_MOUSEEVENTF_WHEEL, 0, ctypes.pointer(extra))
+    input_struct = _INPUT(_MAPPING_INPUT_MOUSE, _INPUT_UNION(mi=mouse_input))
+    return _mapping_send_input(input_struct)
+
+
+def _send_mapped_wheel_event(input_name):
+    clicks = int(MOUSE_SCROLL_INPUTS.get(input_name, 0))
+    if clicks == 0:
+        return False
+    return _send_native_wheel_delta(clicks * _MAPPING_WHEEL_DELTA)
+
+
+def _native_scroll(clicks):
+    # 旧桌面滚动路径把 clicks 原样作为 wheel delta 传给 SendInput。
+    return _send_native_wheel_delta(clicks)
+
+
+def _send_relative_mouse_move(dx, dy):
+    dx = int(round(float(dx)))
+    dy = int(round(float(dy)))
+    if dx == 0 and dy == 0:
+        return True
+    extra = ctypes.c_ulong(0)
+    flags = _MAPPING_MOUSEEVENTF_MOVE | _MAPPING_MOUSEEVENTF_MOVE_NOCOALESCE
+    mouse_input = _MOUSEINPUT(dx, dy, 0, flags, 0, ctypes.pointer(extra))
+    input_struct = _INPUT(_MAPPING_INPUT_MOUSE, _INPUT_UNION(mi=mouse_input))
+    return _mapping_send_input(input_struct)
+
+
+def _native_screen_size():
+    try:
+        return (
+            int(_mapping_user32.GetSystemMetrics(0)),
+            int(_mapping_user32.GetSystemMetrics(1)),
+        )
+    except Exception:
+        return (0, 0)
+
+
+def _native_cursor_position():
+    try:
+        point = wintypes.POINT()
+        if _mapping_user32.GetCursorPos(ctypes.byref(point)):
+            return (int(point.x), int(point.y))
+    except Exception:
+        pass
+    return (0, 0)
+
+
+def _native_move_to(x, y):
+    try:
+        return bool(_mapping_user32.SetCursorPos(
+            int(round(float(x))), int(round(float(y)))
+        ))
+    except Exception:
+        return False
+
+
+def _normalize_process_path(path):
+    try:
+        return os.path.normcase(os.path.normpath(os.path.abspath(str(path))))
+    except Exception:
+        return ''
+
+
+def _mapping_path_is_within(file_path, directory_path):
+    try:
+        file_path = _normalize_process_path(file_path)
+        directory_path = _normalize_process_path(directory_path)
+        if not file_path or not directory_path or not os.path.isdir(directory_path):
+            return False
+        return os.path.commonpath([file_path, directory_path]) == directory_path
+    except (ValueError, OSError):
+        return False
+
+
+def _mapping_safe_game_directory(directory_path):
+    directory_path = _normalize_process_path(directory_path)
+    if not directory_path or not os.path.isdir(directory_path):
+        return False
+    _, tail_path = os.path.splitdrive(directory_path)
+    if not tail_path or tail_path == os.sep:
+        return False
+    blocked = {
+        'windows', 'system32', 'syswow64', 'program files', 'program files (x86)',
+        'programdata', 'users', 'steam', 'steamapps', 'common', 'desktop', 'downloads',
+    }
+    tail = os.path.basename(directory_path)
+    if tail in blocked:
+        return False
+    try:
+        if directory_path == _normalize_process_path(os.path.expanduser('~')):
+            return False
+        system_root = _normalize_process_path(os.environ.get('SystemRoot', ''))
+        if system_root and directory_path == system_root:
+            return False
+    except Exception:
+        pass
+    return True
+
+
+def _foreground_pid_matches_game(pid, game_name, apps=None):
+    """判断前台 PID 是否属于目标游戏。
+
+    部分游戏的 apps.json/快捷方式指向启动器，真正的游戏窗口是其子进程；
+    也有游戏会把本体放在启动器工作目录的下级目录。因此匹配顺序为：
+    精确 exe → 祖先进程 exe → 游戏工作目录内的 exe。
+    """
+    try:
+        if apps is None:
+            apps = valid_apps
+        game_apps = [app for app in (apps or []) if app.get('name') == game_name and app.get('path')]
+        if not game_apps:
+            return False
+
+        foreground_process = psutil.Process(int(pid))
+        lineage = [foreground_process]
+        try:
+            lineage.extend(foreground_process.parents())
+        except Exception:
+            pass
+
+        for process in lineage:
+            try:
+                process_exe = _normalize_process_path(process.exe())
+            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, OSError):
+                continue
+            if not process_exe:
+                continue
+            for app in game_apps:
+                app_exe = _normalize_process_path(app.get('path'))
+                if app_exe and process_exe == app_exe:
+                    return True
+
+        try:
+            foreground_exe = _normalize_process_path(foreground_process.exe())
+        except Exception:
+            foreground_exe = ''
+        if foreground_exe:
+            for app in game_apps:
+                app_exe = _normalize_process_path(app.get('path'))
+                work_dir = _normalize_process_path(app.get('work_dir') or os.path.dirname(app_exe))
+                if _mapping_safe_game_directory(work_dir) and _mapping_path_is_within(foreground_exe, work_dir):
+                    return True
+    except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, OSError):
+        return False
+    except Exception:
+        return False
+    return False
+
+
+class MouseMappingWidget(QWidget):
+    """可点击的鼠标示意图，用于选择鼠标按键与滚轮动作。"""
+    BASE_WIDTH = 200
+    BASE_HEIGHT = 360
+
+    def __init__(self, on_select, parent=None):
+        super().__init__(parent)
+        self.mouse_buttons = {}
+        self._scale = 1.0
+        self.setMinimumSize(145, 300)
+        self.setMaximumWidth(230)
+        entries = [
+            ('mouse_left', '左键', 42, 42, 57, 68),
+            ('mouse_right', '右键', 101, 42, 57, 68),
+            ('mouse_middle', '中键', 77, 116, 46, 46),
+            ('mouse_scroll_up', '滚轮 ↑', 45, 282, 110, 32),
+            ('mouse_scroll_down', '滚轮 ↓', 45, 320, 110, 32),
+        ]
+        for key_name, label, x, y, w, h in entries:
+            button = QPushButton(label, self)
+            button.setProperty('mouse_rect', (x, y, w, h))
+            button.setFocusPolicy(Qt.NoFocus)
+            button.setCursor(Qt.PointingHandCursor)
+            button.setToolTip(MOUSE_INPUT_LABELS[key_name])
+            button.clicked.connect(lambda checked=False, name=key_name: on_select(name))
+            self.mouse_buttons[key_name] = button
+
+    def _position_buttons(self):
+        scale = min(self.width() / self.BASE_WIDTH, self.height() / self.BASE_HEIGHT)
+        scale = max(0.1, scale)
+        self._scale = scale
+        offset_x = (self.width() - self.BASE_WIDTH * scale) / 2
+        offset_y = (self.height() - self.BASE_HEIGHT * scale) / 2
+        font = QFont('Microsoft YaHei')
+        font.setPixelSize(max(9, int(12 * scale)))
+        for button in self.mouse_buttons.values():
+            x, y, w, h = button.property('mouse_rect')
+            button.setGeometry(int(offset_x + x * scale), int(offset_y + y * scale),
+                               max(24, int(w * scale)), max(22, int(h * scale)))
+            button.setFont(font)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._position_buttons()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.translate((self.width() - self.BASE_WIDTH * self._scale) / 2,
+                          (self.height() - self.BASE_HEIGHT * self._scale) / 2)
+        painter.scale(self._scale, self._scale)
+        painter.setPen(QPen(QColor('#72818e'), 3))
+        painter.setBrush(QBrush(QColor('#252d34')))
+        painter.drawRoundedRect(QRect(35, 25, 130, 240), 65, 65)
+        painter.setPen(QPen(QColor('#56616d'), 2))
+        painter.drawLine(100, 27, 100, 112)
+        painter.drawLine(37, 112, 163, 112)
+        painter.setPen(QColor('#aeb8c2'))
+        painter.setFont(QFont('Microsoft YaHei', 11))
+        painter.drawText(QRect(45, 190, 110, 30), Qt.AlignCenter, self.tr('鼠标'))
+
+
+class KeyboardKeyCaptureDialog(QDialog):
+    """捕获键盘按键，或选择鼠标按键与滚轮动作。"""
+    def __init__(self, action, parent=None, scale_factor=1.0):
+        super().__init__(parent)
+        self.selected_key = None
+        self.setWindowTitle(self.tr('设置按键'))
+        self.setWindowFlags(Qt.Dialog | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
+        self.setModal(True)
+        screen = QApplication.primaryScreen().availableGeometry()
+        width = min(int(1040 * scale_factor), int(screen.width() * 0.96))
+        height = min(int(650 * scale_factor), int(screen.height() * 0.90))
+        self.resize(width, height)
+        self.setMinimumSize(min(760, width), min(500, height))
+        self.setStyleSheet('QDialog { background: #20242a; border: 1px solid #25ade7; }'
+                           'QLabel { color: white; }'
+                           'QPushButton { background: #3b434d; color: white; border: 1px solid #56616d;'
+                           'border-radius: 4px; padding: 5px; }'
+                           'QPushButton:hover { background: #25ade7; border: 1px solid white; }')
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(20, 16, 20, 16)
+        layout.setSpacing(8)
+        title = QLabel(self.tr('设置 %1').replace('%1', GAMEPAD_ACTION_LABELS.get(action, action)))
+        title.setAlignment(Qt.AlignCenter)
+        title.setStyleSheet('font-size: %dpx; font-weight: bold;' % int(20 * scale_factor))
+        layout.addWidget(title)
+        self.hint = QLabel(self.tr('点击下面的键盘或鼠标按键，也可以直接敲键盘进行绑定；手柄：方向键选择，A 确认，X 清除，B 取消'))
+        self.hint.setAlignment(Qt.AlignCenter)
+        self.hint.setWordWrap(True)
+        self.hint.setStyleSheet('font-size: %dpx; color: #25ade7;' % int(15 * scale_factor))
+        layout.addWidget(self.hint)
+
+        self.keyboard_buttons = {}
+        self.gamepad_key_rows = []
+        keyboard_rows = QVBoxLayout()
+        keyboard_rows.setSpacing(5)
+        rows = [
+            [('Esc', 'esc')] + [('F%d' % i, 'f%d' % i) for i in range(1, 13)]
+            + [('PrtSc', 'printscreen'), ('Del', 'delete')],
+            [('`', '`')] + [(str(i), str(i)) for i in range(1, 10)]
+            + [('0', '0'), ('-', '-'), ('=', '='), ('Bksp', 'backspace')],
+            [('Tab', 'tab')] + [(letter, letter.lower()) for letter in 'QWERTYUIOP']
+            + [('[', '['), (']', ']'), ('\\', '\\')],
+            [('Caps', 'capslock')] + [(letter, letter.lower()) for letter in 'ASDFGHJKL']
+            + [(';', ';'), ("'", "'"), ('Enter', 'enter')],
+            [('Shift', 'shift')] + [(letter, letter.lower()) for letter in 'ZXCVBNM']
+            + [(',', ','), ('.', '.'), ('/', '/')],
+            [('Ctrl', 'ctrl'), ('Win', 'winleft'), ('Alt', 'alt'), ('Space', 'space'),
+             ('←', 'left'), ('↑', 'up'), ('↓', 'down'), ('→', 'right')],
+            [('Insert', 'insert'), ('Home', 'home'), ('End', 'end'), ('PgUp', 'pageup'),
+             ('PgDn', 'pagedown'), ('Num', 'numlock'), ('ScrLk', 'scrolllock'), ('Pause', 'pause')],
+        ]
+        key_height = max(25, min(int(35 * scale_factor), int(height / 17)))
+        key_font_size = max(9, min(int(12 * scale_factor), int(height / 50)))
+        for entries in rows:
+            self.gamepad_key_rows.append([key_name for _label, key_name in entries])
+            row = QHBoxLayout()
+            row.setSpacing(4)
+            row.setContentsMargins(0, 0, 0, 0)
+            for label, key_name in entries:
+                key_button = QPushButton(label)
+                key_button.setFocusPolicy(Qt.NoFocus)
+                key_button.setCursor(Qt.PointingHandCursor)
+                key_button.setMinimumHeight(key_height)
+                key_button.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+                key_button.setStyleSheet('font-size: %dpx;' % key_font_size)
+                key_button.clicked.connect(lambda checked=False, name=key_name: self.choose_key(name))
+                stretch = 4 if key_name == 'space' else (2 if len(label) > 3 else 1)
+                row.addWidget(key_button, stretch)
+                self.keyboard_buttons[key_name] = key_button
+            keyboard_rows.addLayout(row)
+        keyboard_widget = QWidget()
+        keyboard_widget.setLayout(keyboard_rows)
+        selectors = QHBoxLayout()
+        selectors.setSpacing(12)
+        selectors.addWidget(keyboard_widget, 1)
+        self.mouse_widget = MouseMappingWidget(self.choose_key)
+        selectors.addWidget(self.mouse_widget)
+        layout.addLayout(selectors, 1)
+
+        buttons = QHBoxLayout()
+        clear_button = QPushButton(self.tr('清除映射'))
+        clear_button.clicked.connect(self.clear_mapping)
+        cancel_button = QPushButton(self.tr('取消'))
+        cancel_button.clicked.connect(self.reject)
+        for button in (clear_button, cancel_button):
+            button.setFocusPolicy(Qt.NoFocus)
+            button.setMinimumHeight(int(36 * scale_factor))
+            buttons.addWidget(button)
+        self.clear_mapping_button = clear_button
+        self.cancel_button = cancel_button
+        self.gamepad_footer_buttons = [clear_button, cancel_button]
+        layout.addLayout(buttons)
+        self._init_gamepad_navigation()
+
+        if parent:
+            self.move(parent.geometry().center() - self.rect().center())
+        else:
+            self.move(screen.center() - self.rect().center())
+
+    def choose_key(self, key_name):
+        self.selected_key = key_name
+        self.accept()
+
+    def clear_mapping(self):
+        self.selected_key = ''
+        self.accept()
+
+    def _init_gamepad_navigation(self):
+        """使用与云端存档页一致的区域状态 + 索引方式，避免复杂几何导航。"""
+        self._gamepad_zone = 'keyboard'  # keyboard / mouse / footer
+        self._gamepad_row = 0
+        self._gamepad_col = 0
+        self._gamepad_mouse_index = 0
+        self._gamepad_footer_index = 0
+        self._gamepad_footer_return_zone = 'keyboard'
+        self._gamepad_last_input = 0
+        self._gamepad_ignore_until = _get_ticks() + 300
+        self._gamepad_input_delay = 170
+        self._gamepad_original_styles = {
+            button: button.styleSheet() for button in self._gamepad_nav_buttons()
+        }
+        self._update_gamepad_highlight()
+
+    def _gamepad_nav_buttons(self):
+        buttons = list(self.keyboard_buttons.values())
+        buttons.extend(self.mouse_widget.mouse_buttons.values())
+        buttons.extend(getattr(self, 'gamepad_footer_buttons', []))
+        return buttons
+
+    def _clamp_gamepad_indices(self):
+        row_count = len(self.gamepad_key_rows)
+        self._gamepad_row = max(0, min(self._gamepad_row, max(0, row_count - 1)))
+        if self.gamepad_key_rows:
+            col_count = len(self.gamepad_key_rows[self._gamepad_row])
+            self._gamepad_col = max(0, min(self._gamepad_col, max(0, col_count - 1)))
+        mouse_count = len(self.mouse_widget.mouse_buttons)
+        self._gamepad_mouse_index = max(
+            0, min(self._gamepad_mouse_index, max(0, mouse_count - 1)))
+        footer_count = len(self.gamepad_footer_buttons)
+        self._gamepad_footer_index = max(
+            0, min(self._gamepad_footer_index, max(0, footer_count - 1)))
+
+    def _gamepad_current_button(self):
+        self._clamp_gamepad_indices()
+        if self._gamepad_zone == 'mouse':
+            buttons = list(self.mouse_widget.mouse_buttons.values())
+            return buttons[self._gamepad_mouse_index] if buttons else None
+        if self._gamepad_zone == 'footer':
+            buttons = self.gamepad_footer_buttons
+            return buttons[self._gamepad_footer_index] if buttons else None
+        if not self.gamepad_key_rows:
+            return None
+        key_name = self.gamepad_key_rows[self._gamepad_row][self._gamepad_col]
+        return self.keyboard_buttons.get(key_name)
+
+    def _update_gamepad_highlight(self):
+        for button, style in self._gamepad_original_styles.items():
+            try:
+                button.setStyleSheet(style)
+            except RuntimeError:
+                pass
+        current = self._gamepad_current_button()
+        if current is None:
+            return
+        match = re.search(
+            r'font-size:\s*(\d+)px', self._gamepad_original_styles.get(current, ''))
+        font_size = match.group(1) if match else '13'
+        current.setStyleSheet(
+            'font-size: %spx; font-weight: bold; color: #ffffff;'
+            'background-color: #25ade7; border: 2px solid #ffffff;'
+            'border-radius: 4px; padding: 4px;' % font_size)
+
+    def _move_gamepad_focus(self, action):
+        self._clamp_gamepad_indices()
+        row_count = len(self.gamepad_key_rows)
+
+        if self._gamepad_zone == 'keyboard':
+            col_count = len(self.gamepad_key_rows[self._gamepad_row]) if row_count else 0
+            if action == 'LEFT':
+                if self._gamepad_col > 0:
+                    self._gamepad_col -= 1
+            elif action == 'RIGHT':
+                if self._gamepad_col < col_count - 1:
+                    self._gamepad_col += 1
+                else:
+                    self._gamepad_zone = 'mouse'
+                    # 从键盘右侧进入鼠标图时，按当前键盘行选择纵向位置接近的鼠标键。
+                    self._gamepad_mouse_index = min(
+                        4, max(0, (self._gamepad_row + 2) // 2))
+            elif action == 'UP':
+                if self._gamepad_row > 0:
+                    self._gamepad_row -= 1
+                    self._gamepad_col = min(
+                        self._gamepad_col, len(self.gamepad_key_rows[self._gamepad_row]) - 1)
+            elif action == 'DOWN':
+                if self._gamepad_row < row_count - 1:
+                    self._gamepad_row += 1
+                    self._gamepad_col = min(
+                        self._gamepad_col, len(self.gamepad_key_rows[self._gamepad_row]) - 1)
+                else:
+                    self._gamepad_zone = 'footer'
+                    self._gamepad_footer_index = 0
+                    self._gamepad_footer_return_zone = 'keyboard'
+            return
+
+        if self._gamepad_zone == 'mouse':
+            mouse_count = len(self.mouse_widget.mouse_buttons)
+            if action == 'UP' and self._gamepad_mouse_index > 0:
+                self._gamepad_mouse_index -= 1
+            elif action == 'DOWN' and self._gamepad_mouse_index < mouse_count - 1:
+                self._gamepad_mouse_index += 1
+            elif action == 'DOWN':
+                self._gamepad_zone = 'footer'
+                self._gamepad_footer_index = min(1, len(self.gamepad_footer_buttons) - 1)
+                self._gamepad_footer_return_zone = 'mouse'
+            elif action == 'LEFT':
+                self._gamepad_zone = 'keyboard'
+            return
+
+        if self._gamepad_zone == 'footer':
+            footer_count = len(self.gamepad_footer_buttons)
+            if action == 'LEFT' and self._gamepad_footer_index > 0:
+                self._gamepad_footer_index -= 1
+            elif action == 'RIGHT' and self._gamepad_footer_index < footer_count - 1:
+                self._gamepad_footer_index += 1
+            elif action == 'UP':
+                self._gamepad_zone = self._gamepad_footer_return_zone
+
+    def handle_gamepad_input(self, action):
+        now = _get_ticks()
+        if now < self._gamepad_ignore_until:
+            return
+        if now - self._gamepad_last_input < self._gamepad_input_delay:
+            return
+        self._gamepad_last_input = now
+
+        if action in ('UP', 'DOWN', 'LEFT', 'RIGHT'):
+            self._move_gamepad_focus(action)
+            self._update_gamepad_highlight()
+            self._gamepad_ignore_until = now + 120
+            return
+        if action == 'A':
+            button = self._gamepad_current_button()
+            if button is not None and button.isEnabled():
+                button.click()
+            self._gamepad_ignore_until = now + 300
+            return
+        if action == 'X':
+            self.clear_mapping()
+            return
+        if action == 'B':
+            self.reject()
+
+    def keyPressEvent(self, event):
+        if event.isAutoRepeat():
+            return
+        key = event.key()
+        special = {
+            Qt.Key_Space: 'space', Qt.Key_Return: 'enter', Qt.Key_Enter: 'enter',
+            Qt.Key_Escape: 'esc', Qt.Key_Tab: 'tab', Qt.Key_Backtab: 'tab',
+            Qt.Key_Backspace: 'backspace', Qt.Key_Delete: 'delete', Qt.Key_Insert: 'insert',
+            Qt.Key_Left: 'left', Qt.Key_Right: 'right', Qt.Key_Up: 'up', Qt.Key_Down: 'down',
+            Qt.Key_Home: 'home', Qt.Key_End: 'end', Qt.Key_PageUp: 'pageup',
+            Qt.Key_PageDown: 'pagedown', Qt.Key_CapsLock: 'capslock',
+            Qt.Key_NumLock: 'numlock', Qt.Key_ScrollLock: 'scrolllock',
+            Qt.Key_Print: 'printscreen', Qt.Key_Pause: 'pause',
+            Qt.Key_Shift: 'shift', Qt.Key_Control: 'ctrl', Qt.Key_Alt: 'alt',
+            Qt.Key_Meta: 'winleft', Qt.Key_Super_L: 'winleft', Qt.Key_Super_R: 'winright',
+            Qt.Key_Minus: '-', Qt.Key_Equal: '=', Qt.Key_BracketLeft: '[',
+            Qt.Key_BracketRight: ']', Qt.Key_Semicolon: ';', Qt.Key_Apostrophe: "'",
+            Qt.Key_Comma: ',', Qt.Key_Period: '.', Qt.Key_Slash: '/',
+            Qt.Key_Backslash: '\\', Qt.Key_QuoteLeft: '`',
+        }
+        for number in range(1, 25):
+            special[getattr(Qt, 'Key_F%d' % number)] = 'f%d' % number
+        if Qt.Key_A <= key <= Qt.Key_Z:
+            key_name = chr(key).lower()
+        elif Qt.Key_0 <= key <= Qt.Key_9:
+            key_name = chr(key)
+        else:
+            key_name = special.get(key)
+        if not key_name or _mapping_key_virtual_key(key_name) is None:
+            self.hint.setText(self.tr('暂不支持此按键，请按其他键'))
+            return
+        self.choose_key(key_name)
+
+
+class GamepadLayoutWidget(QWidget):
+    """可点击的 Xbox 风格手柄布局图。"""
+    BASE_WIDTH = 900
+    BASE_HEIGHT = 500
+
+    def __init__(self, mapping, on_edit, parent=None):
+        super().__init__(parent)
+        self.mapping = dict(mapping)
+        self.buttons = {}
+        self._control_scale = 1.0
+        self.setMinimumSize(640, 356)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        for action, short_name, x, y, w, h in GAMEPAD_CONTROL_RECTS:
+            button = QPushButton(self)
+            button.setProperty('control_rect', (x, y, w, h))
+            button.setFocusPolicy(Qt.StrongFocus)
+            button.setCursor(Qt.PointingHandCursor)
+            button.clicked.connect(lambda checked=False, name=action: on_edit(name))
+            self.buttons[action] = button
+        self.set_mapping(mapping)
+
+    def set_mapping(self, mapping):
+        self.mapping = dict(mapping)
+        for action, button in self.buttons.items():
+            short_name = next(item[1] for item in GAMEPAD_CONTROL_RECTS if item[0] == action)
+            key_name = self.mapping.get(action, '')
+            button.setText('%s\n%s' % (short_name, _gamepad_key_display(key_name)))
+            button.setToolTip(self.tr('点击设置 %1；当前：%2')
+                              .replace('%1', GAMEPAD_ACTION_LABELS.get(action, action))
+                              .replace('%2', _gamepad_key_display(key_name) if key_name else self.tr('未设置')))
+            face_colors = {'A': '#107c10', 'B': '#a4262c', 'X': '#0078d4', 'Y': '#ca5010'}
+            background = face_colors.get(action, '#35404b' if action.startswith(('L_', 'R_')) else '#414a53')
+            border = '#65d5ff' if key_name else '#65717c'
+            button.setStyleSheet(
+                'QPushButton { background: %s; color: white; border: 2px solid %s; border-radius: 8px; }'
+                'QPushButton:hover, QPushButton:focus { background: #245a71; border: 2px solid #ffffff; }'
+                % (background, border)
+            )
+
+    def _position_controls(self):
+        scale = min(self.width() / self.BASE_WIDTH, self.height() / self.BASE_HEIGHT)
+        scale = max(0.1, scale)
+        self._control_scale = scale
+        offset_x = (self.width() - self.BASE_WIDTH * scale) / 2
+        offset_y = (self.height() - self.BASE_HEIGHT * scale) / 2
+        font = QFont('Microsoft YaHei')
+        font.setPixelSize(max(8, int(11 * scale)))
+        font.setBold(True)
+        for button in self.buttons.values():
+            x, y, w, h = button.property('control_rect')
+            button.setGeometry(int(offset_x + x * scale), int(offset_y + y * scale),
+                               max(20, int(w * scale)), max(18, int(h * scale)))
+            button.setFont(font)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._position_controls()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        scale = self._control_scale
+        painter.translate((self.width() - self.BASE_WIDTH * scale) / 2,
+                          (self.height() - self.BASE_HEIGHT * scale) / 2)
+        painter.scale(scale, scale)
+        painter.setPen(QPen(QColor('#596773'), 3))
+        painter.setBrush(QBrush(QColor('#252d34')))
+        painter.drawRoundedRect(QRect(40, 82, 820, 360), 100, 100)
+        painter.drawEllipse(QRect(35, 245, 230, 240))
+        painter.drawEllipse(QRect(635, 245, 230, 240))
+        painter.setPen(QPen(QColor('#43515d'), 2))
+        painter.setBrush(QBrush(QColor('#1b2228')))
+        painter.drawEllipse(QRect(185, 135, 130, 130))
+        painter.drawEllipse(QRect(445, 315, 130, 130))
+        painter.drawRoundedRect(QRect(75, 295, 230, 115), 30, 30)
+        painter.setPen(QColor('#80909c'))
+        painter.setFont(QFont('Microsoft YaHei', 10))
+        painter.drawText(QRect(180, 258, 140, 20), Qt.AlignCenter, self.tr('左摇杆'))
+        painter.drawText(QRect(440, 458, 140, 22), Qt.AlignCenter, self.tr('右摇杆'))
+
+
+class GamepadKeyboardMappingDialog(QDialog):
+    """每游戏的手柄到键盘映射配置页。"""
+    def __init__(self, game_name, parent=None, scale_factor=1.0):
+        super().__init__(parent)
+        self.game_name = game_name
+        self.scale_factor = scale_factor
+        self._capture_dialog = None
+        self._ignore_gamepad_until = _get_ticks() + 600
+        saved_profiles = settings.get('controller_keyboard_mappings', {})
+        if game_name in saved_profiles:
+            self.mapping = dict(saved_profiles.get(game_name) or {})
+        else:
+            self.mapping = dict(DEFAULT_GAMEPAD_KEYBOARD_MAPPING)
+        self.enabled = game_name in settings.get('on_mapping_clicked', [])
+        saved_mouse_stick = settings.get('controller_mouse_sticks', {}).get(game_name)
+        self.mouse_stick = saved_mouse_stick if saved_mouse_stick in ('left', 'right') else None
+        self.launcher_mouse_assist = game_name in settings.get('launcher_mouse_assist_games', [])
+
+        self.setWindowTitle(self.tr('手柄映射键盘/鼠标 - %1').replace('%1', game_name))
+        self.setWindowFlags(Qt.Dialog | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
+        screen = QApplication.primaryScreen().availableGeometry()
+        width = min(int(1080 * scale_factor), int(screen.width() * 0.94))
+        height = min(int(760 * scale_factor), int(screen.height() * 0.92))
+        self.resize(width, height)
+        self.setMinimumSize(min(760, width), min(590, height))
+        self.move(screen.center() - self.rect().center())
+        self.setStyleSheet(
+            'QDialog { background: #181c21; } QLabel { color: #e8edf2; }'
+            'QCheckBox { color: white; spacing: 8px; } QCheckBox::indicator { width: 20px; height: 20px; }'
+        )
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(26, 20, 26, 20)
+        layout.setSpacing(10)
+
+        title = QLabel(self.tr('手柄 → 键盘 / 鼠标映射'))
+        title.setStyleSheet('font-size: %dpx; font-weight: bold; color: #65d5ff;' % int(26 * scale_factor))
+        layout.addWidget(title)
+        game_label = QLabel(self.tr('当前游戏：%1').replace('%1', game_name))
+        game_label.setStyleSheet('font-size: %dpx; color: #aeb8c2;' % int(14 * scale_factor))
+        layout.addWidget(game_label)
+
+        options = QHBoxLayout()
+        self.enable_check = QCheckBox(self.tr('游玩时开启映射'))
+        self.enable_check.setChecked(self.enabled)
+        self.enable_check.setStyleSheet('font-size: %dpx;' % int(16 * scale_factor))
+        options.addWidget(self.enable_check)
+        self.summary_label = QLabel()
+        self.summary_label.setStyleSheet('color: #65d5ff;')
+        options.addWidget(self.summary_label)
+        options.addStretch()
+        self.device_label = QLabel(self._controller_name(parent))
+        self.device_label.setStyleSheet('color: #aeb8c2;')
+        options.addWidget(self.device_label)
+        layout.addLayout(options)
+
+        stick_options = QHBoxLayout()
+        stick_label = QLabel(self.tr('摇杆映射为鼠标：'))
+        stick_label.setStyleSheet('color: #aeb8c2;')
+        stick_options.addWidget(stick_label)
+        self.left_mouse_check = QCheckBox(self.tr('左摇杆控制移动'))
+        self.right_mouse_check = QCheckBox(self.tr('右摇杆控制移动'))
+        self.left_mouse_check.setChecked(self.mouse_stick == 'left')
+        self.right_mouse_check.setChecked(self.mouse_stick == 'right')
+        # 两个复选框互斥，后选中的摇杆接管鼠标移动；主动选择摇杆鼠标即视为要启用映射。
+        self.left_mouse_check.toggled.connect(self._on_left_stick_toggled)
+        self.right_mouse_check.toggled.connect(self._on_right_stick_toggled)
+        stick_options.addWidget(self.left_mouse_check)
+        stick_options.addWidget(self.right_mouse_check)
+        stick_options.addStretch()
+        layout.addLayout(stick_options)
+
+        self.assist_check = QCheckBox(self.tr('启动器操作辅助（开始游戏时呼出程序鼠标模拟）'))
+        self.assist_check.setChecked(self.launcher_mouse_assist)
+        self.assist_check.setStyleSheet('font-size: %dpx; color: #d7c587;' % int(14 * scale_factor))
+        layout.addWidget(self.assist_check)
+
+        self.hint_label = QLabel(self.tr('点击手柄上的控件，可设置键盘或鼠标按键；摇杆也可直接控制鼠标移动。'))
+        self.hint_label.setStyleSheet('color: #aeb8c2; font-size: %dpx;' % int(13 * scale_factor))
+        layout.addWidget(self.hint_label)
+
+        try:
+            is_running_as_admin = bool(ctypes.windll.shell32.IsUserAnAdmin())
+        except Exception:
+            is_running_as_admin = False
+        if not is_running_as_admin:
+            self.permission_hint = QLabel(self.tr(
+                '兼容性：已改用硬件扫描码和相对鼠标位移。若游戏以管理员身份运行，'
+                '请也以管理员身份启动本程序，否则 Windows 会拦截模拟键鼠输入。'))
+            self.permission_hint.setWordWrap(True)
+            self.permission_hint.setStyleSheet(
+                'color: #d7c587; font-size: %dpx;' % int(12 * scale_factor))
+            layout.addWidget(self.permission_hint)
+
+        self.layout_widget = GamepadLayoutWidget(self.mapping, self.edit_action, self)
+        layout.addWidget(self.layout_widget, 1)
+
+        footer = QHBoxLayout()
+        self.preset_button = QPushButton(self.tr('载入常用预设'))
+        self.preset_button.clicked.connect(self.load_preset)
+        self.clear_button = QPushButton(self.tr('清空全部'))
+        self.clear_button.clicked.connect(self.clear_all)
+        self.cancel_button = QPushButton(self.tr('取消'))
+        self.cancel_button.clicked.connect(self.reject)
+        self.save_button = QPushButton(self.tr('保存配置'))
+        self.save_button.clicked.connect(self.accept)
+        for button in (self.preset_button, self.clear_button, self.cancel_button, self.save_button):
+            button.setMinimumHeight(int(40 * scale_factor))
+            button.setCursor(Qt.PointingHandCursor)
+        self.preset_button.setStyleSheet(self._button_style('#3b4650'))
+        self.clear_button.setStyleSheet(self._button_style('#3b4650'))
+        self.cancel_button.setStyleSheet(self._button_style('#3b4650'))
+        self.save_button.setStyleSheet(self._button_style('#087ea4'))
+        footer.addWidget(self.preset_button)
+        footer.addWidget(self.clear_button)
+        footer.addStretch()
+        footer.addWidget(self.cancel_button)
+        footer.addWidget(self.save_button)
+        layout.addLayout(footer)
+
+        self.focus_items = ([self.enable_check, self.left_mouse_check, self.right_mouse_check, self.assist_check]
+                            + list(self.layout_widget.buttons.values())
+                            + [self.preset_button, self.clear_button, self.cancel_button, self.save_button])
+        self.focus_index = 0
+        self.enable_check.setFocus()
+        self._update_summary()
+        self._update_gamepad_focus_style()
+
+    def _update_gamepad_focus_style(self):
+        """复选框没有明显的 Qt focus 边框，手柄导航时单独叠加高对比高亮。"""
+        for item in self.focus_items:
+            if isinstance(item, QCheckBox):
+                _restore_gamepad_checkbox_focus_style(item)
+        if 0 <= self.focus_index < len(self.focus_items):
+            current = self.focus_items[self.focus_index]
+            if isinstance(current, QCheckBox):
+                current.setStyleSheet(_gamepad_checkbox_focus_qss(current, self.scale_factor))
+
+    @staticmethod
+    def _controller_name(parent):
+        try:
+            launcher = parent.parent()
+            controllers = launcher.controller_thread.controllers
+            if controllers:
+                controller = next(iter(controllers.values()))['controller']
+                return controller.get_name()
+        except Exception:
+            pass
+        return '未检测到手柄（仍可先配置）'
+
+    @staticmethod
+    def _button_style(color):
+        return ('QPushButton { background: %s; color: white; border: 0; border-radius: 6px; padding: 8px 16px; }'
+                'QPushButton:hover, QPushButton:focus { background: #25ade7; border: 1px solid white; }' % color)
+
+    def _update_summary(self):
+        count = sum(1 for key in self.mapping.values() if key)
+        self.summary_label.setText(self.tr('已配置 %1 / %2 项')
+                                   .replace('%1', str(count)).replace('%2', str(len(GAMEPAD_ACTION_LABELS))))
+
+    def edit_action(self, action):
+        self._capture_dialog = KeyboardKeyCaptureDialog(action, self, self.scale_factor)
+        result = self._capture_dialog.exec_()
+        selected_key = self._capture_dialog.selected_key
+        self._capture_dialog = None
+        self._ignore_gamepad_until = _get_ticks() + 300
+        if result == QDialog.Accepted:
+            if selected_key:
+                self.mapping[action] = selected_key
+            else:
+                self.mapping.pop(action, None)
+            self.layout_widget.set_mapping(self.mapping)
+            self._update_summary()
+            if self.mapping:
+                self.enable_check.setChecked(True)
+
+    def _on_left_stick_toggled(self, checked):
+        if checked:
+            self.right_mouse_check.setChecked(False)
+            self.enable_check.setChecked(True)
+
+    def _on_right_stick_toggled(self, checked):
+        if checked:
+            self.left_mouse_check.setChecked(False)
+            self.enable_check.setChecked(True)
+
+    def load_preset(self):
+        self.mapping = dict(DEFAULT_GAMEPAD_KEYBOARD_MAPPING)
+        self.layout_widget.set_mapping(self.mapping)
+        self.enable_check.setChecked(True)
+        self._update_summary()
+
+    def clear_all(self):
+        self.mapping = {}
+        self.left_mouse_check.setChecked(False)
+        self.right_mouse_check.setChecked(False)
+        self.layout_widget.set_mapping(self.mapping)
+        self._update_summary()
+
+    def accept(self):
+        has_mapping = (any(self.mapping.values()) or self.left_mouse_check.isChecked()
+                       or self.right_mouse_check.isChecked())
+        if self.enable_check.isChecked() and not has_mapping:
+            self.hint_label.setText(self.tr('开启映射前请至少设置一个按键，或开启一个摇杆鼠标功能。'))
+            self.hint_label.setStyleSheet('color: #ff8a80;')
+            return
+        self.enabled = self.enable_check.isChecked()
+        self.launcher_mouse_assist = self.assist_check.isChecked()
+        if self.left_mouse_check.isChecked():
+            self.mouse_stick = 'left'
+        elif self.right_mouse_check.isChecked():
+            self.mouse_stick = 'right'
+        else:
+            self.mouse_stick = None
+        super().accept()
+
+    def handle_gamepad_input(self, action):
+        if self._capture_dialog is not None:
+            handler = getattr(self._capture_dialog, 'handle_gamepad_input', None)
+            if callable(handler):
+                handler(action)
+            elif action == 'B':
+                self._capture_dialog.reject()
+            return
+        try:
+            focused_widget = QApplication.focusWidget()
+            if focused_widget in self.focus_items:
+                self.focus_index = self.focus_items.index(focused_widget)
+        except RuntimeError:
+            pass
+        if _get_ticks() < self._ignore_gamepad_until:
+            return
+        if action == 'B':
+            self.reject()
+        elif action == 'START':
+            self.accept()
+        elif action == 'A':
+            self.focus_items[self.focus_index].click()
+            self._update_gamepad_focus_style()
+        elif action == 'X' and self.focus_items[self.focus_index] in self.layout_widget.buttons.values():
+            action_name = next(name for name, button in self.layout_widget.buttons.items()
+                               if button is self.focus_items[self.focus_index])
+            self.mapping.pop(action_name, None)
+            self.layout_widget.set_mapping(self.mapping)
+            self._update_summary()
+        elif action in ('UP', 'LEFT', 'DOWN', 'RIGHT'):
+            step = -1 if action in ('UP', 'LEFT') else 1
+            self.focus_index = (self.focus_index + step) % len(self.focus_items)
+            self.focus_items[self.focus_index].setFocus()
+            self._update_gamepad_focus_style()
+            self._ignore_gamepad_until = _get_ticks() + 80
+
+
 class ScreenshotWindow(QDialog):
     def __init__(self, parent=None, initial_game=None):
         super().__init__(parent)
@@ -5932,18 +7165,44 @@ class ScreenshotWindow(QDialog):
             pass
         def on_mapping_clicked():
             game_name = self.game_name_label.text()
-            # 读取 set.json 的 on_mapping_clicked 列表
-            if "on_mapping_clicked" not in settings:
-                settings["on_mapping_clicked"] = []
-            if game_name in settings["on_mapping_clicked"]:
-                settings["on_mapping_clicked"].remove(game_name)
-                self.btn_mapping.setText(self.tr("游玩时开启映射(×)"))
+            dialog = GamepadKeyboardMappingDialog(game_name, self, self.scale_factor)
+            self.active_dialog = dialog
+            result = dialog.exec_()
+            self.active_dialog = None
+            self.ignore_input_until = _get_ticks() + 350
+            if result != QDialog.Accepted:
+                return
+
+            profiles = settings.setdefault("controller_keyboard_mappings", {})
+            profiles[game_name] = dict(dialog.mapping)
+            mouse_sticks = settings.setdefault("controller_mouse_sticks", {})
+            if dialog.mouse_stick:
+                mouse_sticks[game_name] = dialog.mouse_stick
             else:
-                settings["on_mapping_clicked"].append(game_name)
-                self.btn_mapping.setText(self.tr("游玩时开启映射(✔)"))
-            # 保存到 set.json
+                mouse_sticks.pop(game_name, None)
+            assist_games = settings.setdefault("launcher_mouse_assist_games", [])
+            if dialog.launcher_mouse_assist and game_name not in assist_games:
+                assist_games.append(game_name)
+            elif not dialog.launcher_mouse_assist and game_name in assist_games:
+                assist_games.remove(game_name)
+            enabled_games = settings.setdefault("on_mapping_clicked", [])
+            if dialog.enabled and game_name not in enabled_games:
+                enabled_games.append(game_name)
+            elif not dialog.enabled and game_name in enabled_games:
+                enabled_games.remove(game_name)
+            self.btn_mapping.setText(self.tr("游玩时开启映射(✔)") if dialog.enabled
+                                     else self.tr("游玩时开启映射(×)"))
             with open(settings_path, "w", encoding="utf-8") as f:
                 json.dump(settings, f, indent=4, ensure_ascii=False)
+
+            # 游戏已在运行时立即应用新配置，无需重启游戏。
+            parent_window = self.parent()
+            if parent_window and game_name in getattr(parent_window, 'player', []):
+                if dialog.enabled:
+                    parent_window.controller_thread.set_keyboard_mapping(
+                        game_name, dialog.mapping, dialog.mouse_stick)
+                else:
+                    parent_window.controller_thread.set_keyboard_mapping(None)
         def on_freeze_clicked():
             game_name = self.game_name_label.text()
             #options = ["跟随全局", "不冻结", "内置核心冻结", "调用雪藏冻结"]
@@ -5976,7 +7235,7 @@ class ScreenshotWindow(QDialog):
             def update_highlight():
                 for i, btn in enumerate(dialog.buttons):
                     if i == dialog.current_index:
-                        btn.setStyleSheet("background-color: #93ffff; color: #222; font-size: 18px; border-radius: 8px;")
+                        btn.setStyleSheet("background-color: #25ade7; color: #222; font-size: 18px; border-radius: 8px;")
                     else:
                         btn.setStyleSheet("background-color: #444444; color: white; font-size: 18px; border-radius: 8px;")
             dialog.update_highlight = update_highlight
@@ -6071,7 +7330,7 @@ class ScreenshotWindow(QDialog):
             def update_highlight():
                 for i, btn in enumerate(dialog.buttons):
                     if i == dialog.current_index:
-                        btn.setStyleSheet("background-color: #93ffff; color: #222; font-size: 18px; border-radius: 8px;")
+                        btn.setStyleSheet("background-color: #25ade7; color: #222; font-size: 18px; border-radius: 8px;")
                     else:
                         btn.setStyleSheet("background-color: #444444; color: white; font-size: 18px; border-radius: 8px;")
             dialog.update_highlight = update_highlight
@@ -6206,7 +7465,7 @@ class ScreenshotWindow(QDialog):
                 list_widget.setStyleSheet(f"""
                     QListWidget {{ color: white; background-color: #2b2b2b; border-radius: 8px; padding: 8px; }}
                     QListWidget::item {{ padding: 12px; }}
-                    QListWidget::item:selected {{ background-color: #93ffff; color: #222; border-radius: 6px; }}
+                    QListWidget::item:selected {{ background-color: #25ade7; color: #222; border-radius: 6px; }}
                     QScrollBar:vertical {{ background: transparent; width: 14px; margin: 0px 0px 0px 0px; }}
                     QScrollBar::handle:vertical {{ background: #555; border-radius: 7px; min-height: 20px; }}
                     QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0px; }}
@@ -6653,8 +7912,8 @@ class ScreenshotWindow(QDialog):
             def _refresh_dialog_highlight():
                 _active = f"""
                     QPushButton {{
-                        background-color: #4a4a4a; color: #93ffff;
-                        border: {int(2 * _sc)}px solid #93ffff;
+                        background-color: #4a4a4a; color: #25ade7;
+                        border: {int(2 * _sc)}px solid #25ade7;
                         border-radius: {int(6 * _sc)}px;
                         font-size: {int(14 * _sc)}px;
                         padding: {int(8 * _sc)}px {int(16 * _sc)}px;
@@ -7072,7 +8331,7 @@ class ScreenshotWindow(QDialog):
             self.listWidget.scrollToItem(self.buttons[self.current_index])
             for i, item in enumerate(self.buttons):
                 if i == self.current_index:
-                    item.setBackground(QColor("#93ffff"))
+                    item.setBackground(QColor("#25ade7"))
                     img_path = item.data(Qt.UserRole)
                     allidx = len(self.current_screenshots)
                     for idx, (path, game, ts) in enumerate(self.current_screenshots):
@@ -7692,7 +8951,7 @@ class ScreenshotWindow(QDialog):
                         color: white;
                         text-align: center;
                         padding: {int(10 * self.scale_factor)}px;
-                        border: {int(2 * self.scale_factor)}px solid #93ffff;
+                        border: {int(2 * self.scale_factor)}px solid #25ade7;
                         font-size: {int(30 * self.scale_factor)}px;
                     }}
                 """)
@@ -7719,7 +8978,7 @@ class ScreenshotWindow(QDialog):
                 background-color: #3a3a3a;
                 color: white;
                 padding: 0 {int(14 * _sc)}px;
-                border: {int(2 * _sc)}px solid #93ffff;
+                border: {int(2 * _sc)}px solid #25ade7;
                 border-radius: 6px;
             }}
             QPushButton:hover {{ background-color: #4a4a4a; }}
@@ -8716,7 +9975,7 @@ class ConfirmDialog(QDialog):
                     border = "2px solid #ffffff"
                 else:
                     bg_color = "#245A71"  # 深绿色
-                    border = "1px solid #93ffff"
+                    border = "1px solid #25ade7"
                 
                 button.setStyleSheet(f"""
                     QPushButton {{
@@ -9714,13 +10973,16 @@ class SunshineAppManagerThread(QThread):
             return
         # 构建命令行参数，正确拼接每个参数
         cmdline = "SunshineAppManager.exe " + " ".join(f"\"{str(arg)}\"" for arg in self.args)
+        # Popen 用的参数列表：必须带上 self.args，否则 qsaa 只会打开主界面
+        # （--choosecover / --delete 等 CLI 模式不会生效）
+        launch_cmd = ["SunshineAppManager.exe"] + [str(arg) for arg in self.args]
 
         try:
             # 检查是否使用同级权限启动
             if settings.get("use_peer_level_launch", False):
                 try:
                     print(f"以同级权限启动: {cmdline}")
-                    proc = subprocess.Popen(["SunshineAppManager.exe"])
+                    proc = subprocess.Popen(launch_cmd)
                     proc.wait()  # 等待进程完成
                     print("SunshineAppManager.exe 已结束")
                     self.finished_signal.emit()
@@ -9758,7 +11020,7 @@ class SunshineAppManagerThread(QThread):
                     QMessageBox.warning(None, QApplication.translate("Simplenite", "权限提示（可能需要重新进入软件）"), QApplication.translate("Simplenite", "CreateProcessAsUser 失败（权限不足）。已启用同级权限启动模式规避此问题，可前往应用设置-实验性功能查看该选项详情"))
                     try:
                         print(f"以同级权限启动: {cmdline}")
-                        proc = subprocess.Popen(["SunshineAppManager.exe"])
+                        proc = subprocess.Popen(launch_cmd)
                         proc.wait()  # 等待进程完成
                         print("SunshineAppManager.exe 已结束")
                     except Exception as retry_e:
@@ -9785,6 +11047,57 @@ class SunshineOrderSyncThread(QThread):
         except Exception as e:
             ok, message = False, str(e)
         self.sync_done.emit(ok, message)
+
+
+def build_game_actions_menu(parent, game_name, has_backup, on_action, tr_func=None):
+    """构建游戏操作简略菜单。
+
+    “查看全部游戏”面板三点按钮与游戏封面右键菜单共用同一份菜单内容，
+    on_action(key) 在选中某项时被调用，key 与详情页左侧动作标识一致。
+    """
+    tr = tr_func or (lambda text: text)
+    name = str(game_name)
+    menu = QMenu(parent)
+    menu.setStyleSheet("""
+        QMenu, QMenu::item {
+            color: white;
+            background-color: #232323;
+        }
+        QMenu::item:selected,
+        QMenu QMenu::item:selected {
+            color: black;
+            background-color: #25ade7;
+        }
+    """)
+
+    def _add(text, key):
+        act = menu.addAction(text)
+        act.triggered.connect(lambda checked=False, k=key: on_action(k))
+        return act
+
+    _add(tr("同步游戏存档") if has_backup else tr("设置存档路径"), "sync")
+    if has_backup:
+        _add(tr("恢复游戏存档"), "restore")
+        _add(tr("查看存档列表"), "backup_list")
+    menu.addSeparator()
+    mapping_on = name in settings.get("on_mapping_clicked", [])
+    _add(tr("游玩时开启映射(✔)") if mapping_on else tr("游玩时开启映射(×)"), "mapping")
+    freeze_mode = settings.get("freeze_mode", {}).get(name, "跟随全局")
+    _add(tr("冻结方式(%1)").replace('%1', freeze_mode), "freeze")
+    custom_on = name in [item.get("name") for item in settings.get("custom_valid_apps", [])]
+    _add(tr("配置自定义进程(✔)") if custom_on else tr("配置自定义进程(×)"), "custom_proc")
+    tool_count = 0
+    for item in settings.get("custom_tools", []):
+        if item.get("name") == name:
+            tool_count = len(item.get("tools", []))
+            break
+    _add(tr("附加工具启动(%1)").replace('%1', str(tool_count)), "tools")
+    menu.addSeparator()
+    _add(tr("自定义封面"), "cover")
+    _add(tr("重命名游戏名称"), "rename")
+    _add(tr("打开游戏文件夹"), "open_folder")
+    _add(tr("移除游戏"), "remove")
+    return menu
 
 
 class AllGamesWindow(QWidget):
@@ -9946,7 +11259,7 @@ class AllGamesWindow(QWidget):
         def _apply_hover(active):
             row.setStyleSheet(
                 "background-color: %s; border-radius: %dpx;"
-                % ("#93ffff" if active else "transparent", int(6 * sf))
+                % ("#25ade7" if active else "transparent", int(6 * sf))
             )
             name_lbl.setStyleSheet(
                 "color: %s; background: transparent; border: none; font-size: %dpx;"
@@ -9979,48 +11292,8 @@ class AllGamesWindow(QWidget):
         name = str(game.get("name", ""))
         has_backup = bool(game.get("has_backup"))
         self._popup_menu_open = True
-        menu = QMenu(self)
-        menu.setStyleSheet("""
-            QMenu, QMenu::item {
-                color: white;
-                background-color: #232323;
-            }
-            QMenu::item:selected,
-            QMenu QMenu::item:selected {
-                color: black;
-                background-color: #93ffff;
-            }
-        """)
-
         chosen = []
-
-        def _add(text, key):
-            act = menu.addAction(text)
-            act.triggered.connect(lambda checked=False, k=key: chosen.append(k))
-            return act
-
-        _add(self.tr("同步游戏存档") if has_backup else self.tr("设置存档路径"), "sync")
-        if has_backup:
-            _add(self.tr("恢复游戏存档"), "restore")
-            _add(self.tr("查看存档列表"), "backup_list")
-        menu.addSeparator()
-        mapping_on = name in settings.get("on_mapping_clicked", [])
-        _add(self.tr("游玩时开启映射(✔)") if mapping_on else self.tr("游玩时开启映射(×)"), "mapping")
-        freeze_mode = settings.get("freeze_mode", {}).get(name, "跟随全局")
-        _add(self.tr("冻结方式(%1)").replace('%1', freeze_mode), "freeze")
-        custom_on = name in [item.get("name") for item in settings.get("custom_valid_apps", [])]
-        _add(self.tr("配置自定义进程(✔)") if custom_on else self.tr("配置自定义进程(×)"), "custom_proc")
-        tool_count = 0
-        for item in settings.get("custom_tools", []):
-            if item.get("name") == name:
-                tool_count = len(item.get("tools", []))
-                break
-        _add(self.tr("附加工具启动(%1)").replace('%1', str(tool_count)), "tools")
-        menu.addSeparator()
-        _add(self.tr("自定义封面"), "cover")
-        _add(self.tr("重命名游戏名称"), "rename")
-        _add(self.tr("打开游戏文件夹"), "open_folder")
-        _add(self.tr("移除游戏"), "remove")
+        menu = build_game_actions_menu(self, name, has_backup, chosen.append, self.tr)
 
         try:
             menu.exec_(anchor.mapToGlobal(QPoint(0, anchor.height())))
@@ -10506,6 +11779,11 @@ class GameSelector(QWidget):
             if i == 0 or i == 1 or i == 2 or i == 3:
                 # 前3个按钮为后台任务切换按钮
                 self.control_button_modes[i] = 'background'
+                # 后台应用按钮支持鼠标右键弹出菜单（与手柄 START 键一致）
+                btn.setContextMenuPolicy(Qt.CustomContextMenu)
+                btn.customContextMenuRequested.connect(
+                    lambda pos, idx=i: self.show_background_app_menu(idx)
+                )
             elif i == 4:
                 self.control_button_modes[i] = 'image'
                 btn.setText("🗺️")
@@ -10727,7 +12005,7 @@ class GameSelector(QWidget):
                         # 手动管理 hover 高亮：QMenu 的 action 高亮系统不会触发 QWidget :hover
                         # 注意：用默认参数捕获本次迭代的控件实例，避免 for 循环闭包引用最后一次迭代
                         _normal_bg = "transparent"
-                        _hover_bg = "#93ffff"
+                        _hover_bg = "#25ade7"
                         def _apply_hover(active, _nl=name_lbl, _il=icon_lbl, _rw=row):
                             _nl.setStyleSheet(
                                 f"color: {'black' if active else 'white'}; background: transparent; border: none;")
@@ -10771,7 +12049,7 @@ class GameSelector(QWidget):
                 QMenu::item:selected,
                 QMenu QMenu::item:selected {
                     color: black;
-                    background-color: #93ffff;
+                    background-color: #25ade7;
                 }
             """)
             for app in more_apps:
@@ -10808,7 +12086,7 @@ class GameSelector(QWidget):
                 QMenu::item:selected,
                 QMenu QMenu::item:selected {
                     color: black;
-                    background-color: #93ffff;
+                    background-color: #25ade7;
                 }
             """)
             return tray_menu
@@ -11772,6 +13050,25 @@ class GameSelector(QWidget):
         except Exception as e:
             print(f"显示全部游戏失败: {e}")
 
+    def show_game_context_menu(self, game_name, anchor):
+        """右键游戏封面：复用“查看全部游戏”面板三点按钮的简略菜单。"""
+        has_backup = False
+        try:
+            for g in mao_load_config().get("games", []):
+                if (str(g.get("path", "")).strip()
+                        and str(g.get("name", "")).strip() == game_name):
+                    has_backup = True
+                    break
+        except Exception:
+            pass
+
+        chosen = []
+        menu = build_game_actions_menu(self, game_name, has_backup, chosen.append, self.tr)
+        menu.exec_(anchor.mapToGlobal(QPoint(0, anchor.height())))
+        if chosen:
+            key = chosen[0]
+            QTimer.singleShot(0, lambda: self._run_game_action(game_name, key))
+
     def _run_game_action(self, game_name, action_key):
         """从“全部游戏”面板执行指定游戏详情页左侧按钮动作。
 
@@ -12279,7 +13576,7 @@ class GameSelector(QWidget):
             win32com.client.Dispatch("shell.application").ToggleDesktop()
         except Exception:
             try:
-                pyautogui.hotkey('win', 'd')
+                _native_hotkey('win', 'd')
             except Exception:
                 pass
         # Win+D 处理期间 shell 会重申"屏幕-任务栏"工作区，延迟补回全屏工作区
@@ -12617,21 +13914,21 @@ class GameSelector(QWidget):
         try:
             for jid in range(len(self._kb_last_a_pressed)):
                 if self._kb_last_a_pressed[jid]:
-                    pyautogui.keyUp('space')
+                    _native_key_up('space')
                     self._kb_last_a_pressed[jid] = False
                 if self._kb_last_b_pressed[jid]:
-                    pyautogui.keyUp('backspace')
+                    _native_key_up('backspace')
                     self._kb_last_b_pressed[jid] = False
                 d = self._kb_last_dpad[jid] if jid < len(self._kb_last_dpad) else None
                 if d:
                     if d.get('up'):
-                        pyautogui.keyUp('up'); d['up'] = False
+                        _native_key_up('up'); d['up'] = False
                     if d.get('down'):
-                        pyautogui.keyUp('down'); d['down'] = False
+                        _native_key_up('down'); d['down'] = False
                     if d.get('left'):
-                        pyautogui.keyUp('left'); d['left'] = False
+                        _native_key_up('left'); d['left'] = False
                     if d.get('right'):
-                        pyautogui.keyUp('right'); d['right'] = False
+                        _native_key_up('right'); d['right'] = False
         except Exception:
             pass
         if self.keyboard_overlay_thread:
@@ -12746,24 +14043,24 @@ class GameSelector(QWidget):
                 dpad_state = self._kb_last_dpad[joystick_id]
                 # up
                 if up and not dpad_state['up']:
-                    pyautogui.keyDown('up'); dpad_state['up'] = True
+                    _native_key_down('up'); dpad_state['up'] = True
                 elif not up and dpad_state['up']:
-                    pyautogui.keyUp('up'); dpad_state['up'] = False
+                    _native_key_up('up'); dpad_state['up'] = False
                 # down
                 if down and not dpad_state['down']:
-                    pyautogui.keyDown('down'); dpad_state['down'] = True
+                    _native_key_down('down'); dpad_state['down'] = True
                 elif not down and dpad_state['down']:
-                    pyautogui.keyUp('down'); dpad_state['down'] = False
+                    _native_key_up('down'); dpad_state['down'] = False
                 # left
                 if left and not dpad_state['left']:
-                    pyautogui.keyDown('left'); dpad_state['left'] = True
+                    _native_key_down('left'); dpad_state['left'] = True
                 elif not left and dpad_state['left']:
-                    pyautogui.keyUp('left'); dpad_state['left'] = False
+                    _native_key_up('left'); dpad_state['left'] = False
                 # right
                 if right and not dpad_state['right']:
-                    pyautogui.keyDown('right'); dpad_state['right'] = True
+                    _native_key_down('right'); dpad_state['right'] = True
                 elif not right and dpad_state['right']:
-                    pyautogui.keyUp('right'); dpad_state['right'] = False
+                    _native_key_up('right'); dpad_state['right'] = False
 
                 # A = 输入选中项
                 if a_pressed and not self._kb_last_a_pressed[joystick_id]:
@@ -12779,7 +14076,7 @@ class GameSelector(QWidget):
 
                 # X = 删除（backspace）
                 if x_pressed and not self._kb_last_x_pressed[joystick_id]:
-                    pyautogui.press('backspace')
+                    _native_press('backspace')
 
                 self._kb_last_x_pressed[joystick_id] = x_pressed
 
@@ -12791,7 +14088,7 @@ class GameSelector(QWidget):
 
                 # Y = 空格（space）
                 if y_pressed and not self._kb_last_y_pressed[joystick_id]:
-                    pyautogui.press('space')
+                    _native_press('space')
 
                 self._kb_last_y_pressed[joystick_id] = y_pressed
 
@@ -12934,7 +14231,7 @@ class GameSelector(QWidget):
             if not self._kb_rb_last_pressed:
                 current_f_key = self.keyboard_widget.get_current_f_key()
                 if current_f_key:
-                    pyautogui.press(current_f_key.lower())
+                    _native_press(current_f_key.lower())
                 self._kb_rb_last_pressed = True
         else:
             self._kb_rb_last_pressed = False
@@ -12982,19 +14279,19 @@ class GameSelector(QWidget):
                     sticky_modifiers.append('win')
 
                 if sticky_modifiers:
-                    pyautogui.hotkey(*sticky_modifiers, selected_key.lower())
+                    _native_hotkey(*sticky_modifiers, selected_key.lower())
                 else:
-                    pyautogui.press(selected_key.lower())
+                    _native_press(selected_key.lower())
 
                 self.keyboard_widget.sticky_keys.clear()
                 self.keyboard_widget.update()
             else:
-                pyautogui.press(selected_key.lower())
+                _native_press(selected_key.lower())
         else:
-            pyautogui.press(selected_key.lower())
+            _native_press(selected_key.lower())
     # ==============================
     # 鼠标映射主循环（非“键盘模拟”范围）
-    # - 包含对系统快捷键的 pyautogui 触发，但不属于键盘模拟整理范畴
+    # - 包含系统快捷键的原生输入触发，但不属于键盘模拟整理范畴
     # ==============================
     def mouse_simulation(self):
         """开启鼠标映射"""
@@ -13007,6 +14304,7 @@ class GameSelector(QWidget):
         self.is_mouse_simulation_running = True
 
         if sdl_gamepad.joystick.get_count() == 0:
+            self.is_mouse_simulation_running = False
             self.show_window()
             return
         joysticks = []
@@ -13049,10 +14347,10 @@ class GameSelector(QWidget):
         left_candidate_since = 0  # 候选首次出现的时间戳
         right_candidate = None
         right_candidate_since = 0
-        screen_width, screen_height = pyautogui.size()
-        # 优化：用 ctypes SetCursorPos 直接定位（零延迟），替代 pyautogui.moveTo 的归一化开销；
+        screen_width, screen_height = _native_screen_size()
+        # 使用 SetCursorPos 直接定位（零延迟），避免额外的光标移动归一化开销；
         # 同时大幅缩短等待时间——原 0.7s 主要为等用户手就位，实测 0.15s 足以让首个事件轮询稳定。
-        # 这一步原先贡献了开启鼠标模拟时约 0.7s 的卡顿（含 pyautogui 调用 + sleep）。
+        # 这一步原先贡献了开启鼠标模拟时约 0.7s 的卡顿（含光标移动调用 + sleep）。
         ctypes.windll.user32.SetCursorPos(int(screen_width/2), int(screen_height//1.5))
         time.sleep(0.15)
         #print(f'所有按键: {joystick.get_button(mapping.button_a)}, {joystick.get_button(mapping.button_b)}, {joystick.get_button(mapping.button_x)}, {joystick.get_button(mapping.button_y)}, {joystick.get_button(mapping.start)}, {joystick.get_button(mapping.back)}')
@@ -13095,7 +14393,7 @@ class GameSelector(QWidget):
                 # 让 Qt 事件循环得以处理，否则 while 循环会卡死 GUI
                 # （窗口移动/显示/隐藏等操作都需要 Qt 事件循环驱动）
                 QApplication.processEvents()
-                mouse_x, mouse_y = pyautogui.position()
+                mouse_x, mouse_y = _native_cursor_position()
                 # 仅当鼠标位置发生变化时更新窗口位置
                 if (mouse_x, mouse_y) != (last_mouse_x, last_mouse_y):
                     # 更新窗口位置
@@ -13116,7 +14414,7 @@ class GameSelector(QWidget):
                         right_bottom_x = screen_width - 1  # 最右边
                         right_bottom_y = screen_height - 1  # 最底部
                         # 移动鼠标到屏幕右下角
-                        pyautogui.moveTo(right_bottom_x, right_bottom_y)
+                        _native_move_to(right_bottom_x, right_bottom_y)
                         #time.sleep(0.5)  
                         break
 
@@ -13173,16 +14471,16 @@ class GameSelector(QWidget):
                                 magnifier_open = False
                             # 放大镜打开时，方向键模拟 Ctrl+Alt+方向键
                             if hat_value == (-1, 0):  # 左
-                                pyautogui.hotkey('ctrl', 'alt', 'left')
+                                _native_hotkey('ctrl', 'alt', 'left')
                                 time.sleep(0.2)
                             elif hat_value == (1, 0):  # 右
-                                pyautogui.hotkey('ctrl', 'alt', 'right')
+                                _native_hotkey('ctrl', 'alt', 'right')
                                 time.sleep(0.2)
                             elif hat_value == (0, -1):  # 下
-                                pyautogui.hotkey('ctrl', 'alt', 'down')
+                                _native_hotkey('ctrl', 'alt', 'down')
                                 time.sleep(0.2)
                             elif hat_value == (0, 1):  # 上
-                                pyautogui.hotkey('ctrl', 'alt', 'up')
+                                _native_hotkey('ctrl', 'alt', 'up')
                                 time.sleep(0.2)
                             # 滚动行为不变
                             if joystick.get_button(mapping.button_x) or hat_value == (0, -1):
@@ -13196,13 +14494,13 @@ class GameSelector(QWidget):
                         else:
                             if hat_value == (-1, 0):  # 左
                                 if lt_val > 0.5 or rt_val > 0.5:
-                                    pyautogui.hotkey('left')
+                                    _native_hotkey('left')
                                 else:
                                     self.decrease_volume()
                                 time.sleep(0.2)
                             elif hat_value == (1, 0):  # 右
                                 if lt_val > 0.5 or rt_val > 0.5:
-                                    pyautogui.hotkey('right')
+                                    _native_hotkey('right')
                                 else:
                                     self.increase_volume()
                                 time.sleep(0.2)
@@ -13219,16 +14517,16 @@ class GameSelector(QWidget):
                                 magnifier_open = False
                             # 放大镜打开时，方向键模拟 Ctrl+Alt+方向键
                             if joystick.get_button(mapping.dpad_left):
-                                pyautogui.hotkey('ctrl', 'alt', 'left')
+                                _native_hotkey('ctrl', 'alt', 'left')
                                 time.sleep(0.2)
                             elif joystick.get_button(mapping.dpad_right):
-                                pyautogui.hotkey('ctrl', 'alt', 'right')
+                                _native_hotkey('ctrl', 'alt', 'right')
                                 time.sleep(0.2)
                             elif joystick.get_button(mapping.dpad_down):
-                                pyautogui.hotkey('ctrl', 'alt', 'down')
+                                _native_hotkey('ctrl', 'alt', 'down')
                                 time.sleep(0.2)
                             elif joystick.get_button(mapping.dpad_up):
-                                pyautogui.hotkey('ctrl', 'alt', 'up')
+                                _native_hotkey('ctrl', 'alt', 'up')
                                 time.sleep(0.2)
                             # 滚动行为不变
                             if joystick.get_button(mapping.button_x) or joystick.get_button(mapping.dpad_down):
@@ -13242,13 +14540,13 @@ class GameSelector(QWidget):
                         else:
                             if joystick.get_button(mapping.dpad_left):
                                 if lt_val > 0.5 or rt_val > 0.5:
-                                    pyautogui.hotkey('left')
+                                    _native_hotkey('left')
                                 else:
                                     self.decrease_volume()
                                 time.sleep(0.2)
                             elif joystick.get_button(mapping.dpad_right):
                                 if lt_val > 0.5 or rt_val > 0.5:
-                                    pyautogui.hotkey('right')
+                                    _native_hotkey('right')
                                 else:
                                     self.increase_volume()
                                 time.sleep(0.2)
@@ -13270,7 +14568,7 @@ class GameSelector(QWidget):
                             if marker_hidden:
                                 # 重新显示并对齐当前位置
                                 try:
-                                    mx, my = pyautogui.position()
+                                    mx, my = _native_cursor_position()
                                     window.label.move(mx, my)
                                 except Exception:
                                     pass
@@ -13291,9 +14589,9 @@ class GameSelector(QWidget):
                     def backandstart_pressed():
                         nonlocal magnifier_open
                         if joystick.get_button(mapping.back):
-                            pyautogui.hotkey('win', 'a')
-                            screen_width, screen_height = pyautogui.size()
-                            pyautogui.moveTo(screen_width * 7 / 8, screen_height * 6 / 8)
+                            _native_hotkey('win', 'a')
+                            screen_width, screen_height = _native_screen_size()
+                            _native_move_to(screen_width * 7 / 8, screen_height * 6 / 8)
                             time.sleep(0.5)
                         if joystick.get_button(mapping.start):
                             if not self.is_magnifier_open():
@@ -13331,37 +14629,34 @@ class GameSelector(QWidget):
                         time.sleep(0.2)
                         break
                     if joystick.get_button(mapping.back):  # SELECT 键 → Win+Tab（非键盘模拟范围）
-                        pyautogui.hotkey('win', 'tab')
-                        pyautogui.moveTo(int(screen_width/2), int(screen_height/2))
+                        _native_hotkey('win', 'tab')
+                        _native_move_to(int(screen_width/2), int(screen_height/2))
                         time.sleep(0.5)  # 延迟0.2秒，避免重复触发
 
-                    # 使用右摇杆控制鼠标移动（低灵敏度）
-                    dx = dy = 0
+                    # 右摇杆：直接通过 SendInput 相对位移移动鼠标（低灵敏度）。
+                    # 实际移动事件本身即可让系统/串流画面显示光标，无需再发送净位移为 0 的抖动。
+                    dx = dy = 0.0
                     if abs(rx_axis) > DEADZONE:
-                        self.move_mouse_once()
                         dx = rx_axis * sensitivity1
                     if abs(ry_axis) > DEADZONE:
-                        self.move_mouse_once()
                         dy = ry_axis * sensitivity1
-                    # PyAutoGUI中 y 轴正值向下移动，与摇杆上推为负值刚好对应
-                    pyautogui.moveRel(dx, dy)
+                    # 屏幕坐标 y 轴正值向下，与摇杆上推为负值的方向刚好对应
+                    _send_relative_mouse_move(dx, dy)
 
-                    # 根据摇杆值控制鼠标移动，加入死区处理
-                    dx = dy = 0
+                    # 左摇杆：同样使用原生相对鼠标事件，并加入死区处理
+                    dx = dy = 0.0
                     if abs(x_axis) > DEADZONE:
-                        self.move_mouse_once()
                         dx = x_axis * sensitivity
                     if abs(y_axis) > DEADZONE:
-                        self.move_mouse_once()
                         dy = y_axis * sensitivity
-                    # PyAutoGUI中 y 轴正值向下移动，与摇杆上推为负值刚好对应
-                    pyautogui.moveRel(dx, dy)
+                    # 屏幕坐标 y 轴正值向下，与摇杆上推为负值的方向刚好对应
+                    _send_relative_mouse_move(dx, dy)
 
                     # 在主循环中处理滚动
                     if scrolling_up:
-                        pyautogui.scroll(50)  # 持续向上滚动
+                        _native_scroll(50)  # 持续向上滚动
                     if scrolling_down:
-                        pyautogui.scroll(-50)  # 持续向下滚动
+                        _native_scroll(-50)  # 持续向下滚动
                     #print(f'所有按键: {joystick.get_button(mapping.button_a)}, {joystick.get_button(mapping.button_b)}, {joystick.get_button(mapping.button_x)}, {joystick.get_button(mapping.button_y)}, {joystick.get_button(mapping.start)}, {joystick.get_button(mapping.back)}')
                     #print(f"X轴: {x_axis:.2f}, Y轴: {y_axis:.2f}, 右扳机: {rt_val:.2f}, 左扳机: {lt_val:.2f}, 滚动: {scrolling_up}, {scrolling_down}")
                     clock.tick(int(60*joycount))  # 稳定循环频率 (60 FPS)
@@ -13376,7 +14671,7 @@ class GameSelector(QWidget):
                         self.send_mouse_button(False, 'left')
                     except Exception:
                         try:
-                            pyautogui.mouseUp()
+                            _native_mouse_up('left')
                         except Exception:
                             pass
             except Exception:
@@ -13387,7 +14682,7 @@ class GameSelector(QWidget):
                         self.send_mouse_button(False, 'right')
                     except Exception:
                         try:
-                            pyautogui.mouseUp(button='right')
+                            _native_mouse_up('right')
                         except Exception:
                             pass
             except Exception:
@@ -13398,52 +14693,14 @@ class GameSelector(QWidget):
             self.is_mouse_simulation_running = False
             print("鼠标已退出")
 
-    ########################
-    def move_mouse_once(self):
-        """模拟鼠标移动，避免光标不显示"""
-        def send(dx, dy):
-            extra = ctypes.c_ulong(0)
-            mi = _MOUSEINPUT(dx, dy, 0, 0x0001, 0, ctypes.pointer(extra))  # 0x0001 = MOUSEEVENTF_MOVE
-            inp = _INPUT(0, _INPUT_UNION(mi))  # 0 = INPUT_MOUSE
-            ctypes.windll.user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(_INPUT))
-        send(1, 0)   # 向右移动1像素
-        send(-1, 0)  # 向左移动1像素
-
     def send_mouse_button(self, is_down, button='left'):
-        """用 ctypes SendInput 发送纯鼠标按键按下/抬起事件（无坐标归一化移动副作用）。
+        """用 SendInput 发送纯鼠标按键按下/抬起事件（无坐标移动副作用）。
         - is_down=True -> DOWN；is_down=False -> UP
         - button in {'left', 'right', 'middle'}
-        相比 pyautogui.mouseDown/mouseUp：不带 SetCursorPos、不重置 active window，
-        在摇杆移动/窗口变动期间也不会产生多余的鼠标事件，避免"按住 A 键实际变成高速连点"。
+        不调用 SetCursorPos、不重置活动窗口，在摇杆移动/窗口变动期间也不会
+        产生多余的鼠标事件，避免“按住 A 键实际变成高速连点”。
         """
-        MOUSEEVENTF_LEFTDOWN = 0x0002
-        MOUSEEVENTF_LEFTUP = 0x0004
-        MOUSEEVENTF_RIGHTDOWN = 0x0008
-        MOUSEEVENTF_RIGHTUP = 0x0010
-        MOUSEEVENTF_MIDDLEDOWN = 0x0020
-        MOUSEEVENTF_MIDDLEUP = 0x0040
-        if button == 'left':
-            flags = MOUSEEVENTF_LEFTDOWN if is_down else MOUSEEVENTF_LEFTUP
-        elif button == 'right':
-            flags = MOUSEEVENTF_RIGHTDOWN if is_down else MOUSEEVENTF_RIGHTUP
-        elif button == 'middle':
-            flags = MOUSEEVENTF_MIDDLEDOWN if is_down else MOUSEEVENTF_MIDDLEUP
-        else:
-            return
-        try:
-            extra = ctypes.c_ulong(0)
-            mi = _MOUSEINPUT(0, 0, 0, flags, 0, ctypes.pointer(extra))
-            inp = _INPUT(0, _INPUT_UNION(mi))
-            ctypes.windll.user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(_INPUT))
-        except Exception:
-            # SendInput 失败时回退 pyautogui 作为兜底
-            try:
-                if is_down:
-                    pyautogui.mouseDown(button=button)
-                else:
-                    pyautogui.mouseUp(button=button)
-            except Exception:
-                pass
+        return _send_native_mouse_button(button, key_up=not is_down)
     def is_magnifier_open(self):
         """检查放大镜是否已打开"""
         for process in psutil.process_iter(['name']):
@@ -13617,6 +14874,21 @@ class GameSelector(QWidget):
         t = threading.Thread(target=worker, daemon=True)
         t.start()
 
+    @staticmethod
+    def _rounded_cover_pixmap(pixmap, radius):
+        if pixmap.isNull():
+            return pixmap
+        # QPushButton 的 border-radius 不会裁剪 QIcon，需将封面四角绘制为透明
+        rounded = QPixmap(pixmap.size())
+        rounded.fill(Qt.transparent)
+        painter = QPainter(rounded)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QBrush(pixmap))
+        painter.drawRoundedRect(pixmap.rect(), radius, radius)
+        painter.end()
+        return rounded
+
     def create_game_button(self, game, index):
         """创建游戏按钮和容器"""
         # 创建容器
@@ -13631,6 +14903,7 @@ class GameSelector(QWidget):
             image_path = f"{APP_INSTALL_PATH}\\config\\covers\\{image_path}"
         
         pixmap = QPixmap(image_path).scaled(int(200 * self.scale_factor2), int(267 * self.scale_factor2), Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        pixmap = self._rounded_cover_pixmap(pixmap, int(10 * self.scale_factor2))
         icon = QIcon(pixmap)
         button.setIcon(icon)
         button.setIconSize(pixmap.size())
@@ -13640,9 +14913,6 @@ class GameSelector(QWidget):
                 background-color: #2e2e2e; 
                 border-radius: {int(10 * self.scale_factor2)}px; 
                 border: {int(2 * self.scale_factor2)}px solid #444444;
-            }}
-            QPushButton:hover {{
-                border: {int(2 * self.scale_factor2)}px solid #888888;
             }}
         """)
 
@@ -13657,6 +14927,12 @@ class GameSelector(QWidget):
             else:
                 self.launch_game(idx)
         button.clicked.connect(on_button_clicked)
+
+        # 右键封面：复用“查看全部游戏”三点按钮的简略菜单
+        button.setContextMenuPolicy(Qt.CustomContextMenu)
+        button.customContextMenuRequested.connect(
+            lambda pos, b=button, n=game["name"]: self.show_game_context_menu(n, b)
+        )
 
         # 创建星标（如果已收藏）
         if game["name"] in settings["favorites"]:
@@ -13735,7 +15011,7 @@ class GameSelector(QWidget):
                         QPushButton {{
                             background-color: #3e3e3e;
                             border-radius: {int(10 * self.scale_factor)}px;
-                            border: {int(3 * self.scale_factor)}px solid #93ffff;
+                            border: {int(3 * self.scale_factor)}px solid #25ade7;
                             color: white;
                             font-size: {int(30 * self.scale_factor)}px;
                         }}
@@ -13842,9 +15118,6 @@ class GameSelector(QWidget):
                             QPushButton {{
                                 background-color: rgba(51, 51, 51, 0.75);
                                 border-radius: {int(10 * self.scale_factor2)}px; 
-                                border: {int(3 * self.scale_factor2)}px solid #93ffff;
-                            }}
-                            QPushButton:hover {{
                                 border: {int(3 * self.scale_factor2)}px solid #25ade7;
                             }}
                         """)
@@ -13855,9 +15128,6 @@ class GameSelector(QWidget):
                                 border-radius: {int(10 * self.scale_factor2)}px; 
                                 border: {int(3 * self.scale_factor2)}px solid #555555;
                             }}
-                            QPushButton:hover {{
-                                border: {int(3 * self.scale_factor2)}px solid #888888;
-                            }}
                         """)
 
                 else:
@@ -13866,9 +15136,6 @@ class GameSelector(QWidget):
                             background-color: rgba(51, 51, 51, 0.75);
                             border-radius: {int(10 * self.scale_factor2)}px; 
                             border: {int(2 * self.scale_factor2)}px solid #444444;
-                        }}
-                        QPushButton:hover {{
-                            border: {int(2 * self.scale_factor2)}px solid #888888;
                         }}
                     """)
                     # 移除之前可能存在的高亮动画
@@ -13896,9 +15163,6 @@ class GameSelector(QWidget):
                         font-size: {int(40 * self.scale_factor)}px; 
                         border: {int(5 * self.scale_factor)}px solid #282828;
                     }}
-                    QPushButton:hover {{
-                        border: {int(2 * self.scale_factor)}px solid #888888;
-                    }}
                 """)
             # 如果离开控制按钮区域，则隐藏任何残留的控制按钮标签
             self._hide_control_button_labels()
@@ -13912,9 +15176,6 @@ class GameSelector(QWidget):
                             background-color: rgba(72, 72, 72, 0.75);
                             border-radius: 62%;
                             font-size: {int(40 * self.scale_factor)}px; 
-                            border: {int(4 * self.scale_factor)}px solid #93ffff;
-                        }}
-                        QPushButton:hover {{
                             border: {int(4 * self.scale_factor)}px solid #25ade7;
                         }}
                     """)
@@ -13928,9 +15189,6 @@ class GameSelector(QWidget):
                             font-size: {int(40 * self.scale_factor)}px; 
                             border: {int(5 * self.scale_factor)}px solid #282828;
                         }}
-                        QPushButton:hover {{
-                            border: {int(2 * self.scale_factor)}px solid #888888;
-                        }}
                     """)
             for index, button in enumerate(self.buttons):
                 button.setStyleSheet(f"""
@@ -13938,9 +15196,6 @@ class GameSelector(QWidget):
                         background-color: rgba(51, 51, 51, 0.75);
                         border-radius: {int(10 * self.scale_factor2)}px; 
                         border: {int(2 * self.scale_factor2)}px solid #444444;
-                    }}
-                    QPushButton:hover {{
-                        border: {int(2 * self.scale_factor2)}px solid #888888;
                     }}
                 """)
 
@@ -14900,7 +16155,378 @@ class GameSelector(QWidget):
                     except Exception:
                         pass
             QTimer.singleShot(200, wake_window)
-    
+
+    def show_background_app_menu(self, idx):
+        """后台应用按钮的菜单（手柄 START 键 / 鼠标右键）：第一行为"添加为工具"，
+        第二行为"添加为游戏"（调用 qsaa 无界面接口）；每行右侧小方形按钮 📁
+        打开应用内文件选择器并定位到该应用 exe 所在目录。"""
+        # 关闭已存在的菜单，避免重复弹出
+        try:
+            old_menu = getattr(self, 'background_app_menu', None)
+            if old_menu is not None:
+                old_menu.close()
+        except Exception:
+            pass
+        self.background_app_menu = None
+
+        if not (0 <= idx < len(self.control_buttons)):
+            return
+        btn = self.control_buttons[idx]
+        window_info = getattr(btn, 'window_info', None)
+        if not window_info or getattr(btn, 'is_tool_placeholder', False):
+            return  # 空位或工具占位按钮没有对应的后台应用
+        exe_path = window_info.get('exe_path') or ''
+        if not exe_path:
+            return
+
+        # 同步焦点高亮到该按钮
+        self.current_section = 1
+        self.current_index = idx
+        try:
+            self.update_highlight()
+        except Exception:
+            pass
+
+        scale = self.scale_factor
+        dialog = QDialog(self)
+        # 使用 Qt.Popup：点击菜单外任意区域（或切换前台窗口）时自动关闭
+        dialog.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Popup)
+        dialog.setAttribute(Qt.WA_TranslucentBackground)
+        dialog.setAttribute(Qt.WA_DeleteOnClose)
+        dialog.setModal(False)
+        dialog.current_index = 0
+
+        container = QWidget(dialog)
+        container.setObjectName("bg_app_menu")
+        container.setStyleSheet(f"""
+            QWidget#bg_app_menu {{
+                background-color: rgba(30, 30, 30, 235);
+                border: {int(2 * scale)}px solid #444444;
+                border-radius: {int(10 * scale)}px;
+            }}
+            QLabel {{
+                color: rgba(255, 255, 255, 200);
+                font-size: {int(13 * scale)}px;
+                background: transparent;
+            }}
+        """)
+        layout = QVBoxLayout(container)
+        layout.setContentsMargins(int(12 * scale), int(8 * scale), int(12 * scale), int(8 * scale))
+        layout.setSpacing(int(6 * scale))
+
+        title = (window_info.get('title') or window_info.get('exe_name') or '')
+        if len(title) > 20:
+            title = title[:20] + '...'
+        layout.addWidget(QLabel(title))
+
+        row_layout = QHBoxLayout()
+        row_layout.setSpacing(int(8 * scale))
+
+        item_btn = QPushButton(self.tr("添加为工具"))
+        item_btn.setCursor(Qt.PointingHandCursor)
+        item_btn.setFixedHeight(int(38 * scale))
+
+        folder_btn = QPushButton("📁")
+        folder_btn.setCursor(Qt.PointingHandCursor)
+        folder_btn.setFixedSize(int(38 * scale), int(38 * scale))  # 小正方形按钮
+
+        row_layout.addWidget(item_btn, 1)
+        row_layout.addWidget(folder_btn)
+        layout.addLayout(row_layout)
+
+        # 第二行：「添加为游戏」+ 同款 📁 小按钮（调用 qsaa 的无界面接口 --add-exe）
+        game_row_layout = QHBoxLayout()
+        game_row_layout.setSpacing(int(8 * scale))
+
+        game_btn = QPushButton(self.tr("添加为游戏"))
+        game_btn.setCursor(Qt.PointingHandCursor)
+        game_btn.setFixedHeight(int(38 * scale))
+
+        game_folder_btn = QPushButton("📁")
+        game_folder_btn.setCursor(Qt.PointingHandCursor)
+        game_folder_btn.setFixedSize(int(38 * scale), int(38 * scale))
+
+        game_row_layout.addWidget(game_btn, 1)
+        game_row_layout.addWidget(game_folder_btn)
+        layout.addLayout(game_row_layout)
+
+        # 导航顺序按行优先：[0,1] 添加为工具行，[2,3] 添加为游戏行
+        menu_items = [item_btn, folder_btn, game_btn, game_folder_btn]
+        menu_cols = 2
+
+        hint_label = QLabel(self.tr("A 确认        B 关闭        ↑↓ 切换行"))
+        hint_label.setAlignment(Qt.AlignCenter)
+        layout.addWidget(hint_label)
+
+        def menu_button_qss(selected):
+            border = (f"{int(2 * scale)}px solid #25ade7" if selected
+                      else f"{int(1 * scale)}px solid #555555")
+            return f"""
+                QPushButton {{
+                    background-color: {'#2E7D9B' if selected else '#3a3a3a'};
+                    color: white;
+                    border: {border};
+                    border-radius: {int(6 * scale)}px;
+                    font-size: {int(15 * scale)}px;
+                }}
+                QPushButton:hover {{
+                    background-color: #444444;
+                }}
+            """
+
+        def update_menu_highlight():
+            for i, btn in enumerate(menu_items):
+                btn.setStyleSheet(menu_button_qss(dialog.current_index == i))
+
+        def close_menu():
+            self.background_app_menu = None
+            try:
+                dialog.close()
+            except Exception:
+                pass
+
+        def add_as_tool():
+            close_menu()
+            self._add_background_app_as_tool(exe_path)
+
+        def open_app_folder():
+            close_menu()
+            self._open_app_folder_picker(exe_path)
+
+        def add_as_game():
+            close_menu()
+            self._add_background_app_as_game(exe_path)
+
+        def open_game_folder():
+            close_menu()
+            self._open_app_folder_picker_for_game(exe_path)
+
+        item_btn.clicked.connect(add_as_tool)
+        folder_btn.clicked.connect(open_app_folder)
+        game_btn.clicked.connect(add_as_game)
+        game_folder_btn.clicked.connect(open_game_folder)
+        update_menu_highlight()
+
+        def handle_gamepad_input(action):
+            if action in ('LEFT', 'RIGHT'):
+                # 在同一行内切换（大按钮 <-> 📁）
+                row_start = (dialog.current_index // menu_cols) * menu_cols
+                dialog.current_index = row_start + (1 - dialog.current_index % menu_cols)
+                update_menu_highlight()
+            elif action in ('UP', 'DOWN'):
+                # 在两行之间切换（保持列位置）
+                dialog.current_index = (dialog.current_index + menu_cols) % len(menu_items)
+                update_menu_highlight()
+            elif action == 'A':
+                menu_items[dialog.current_index].click()
+            elif action in ('B', 'START'):
+                close_menu()
+        dialog.handle_gamepad_input = handle_gamepad_input
+        # 点击菜单外/失焦导致弹窗自动关闭时，清理引用
+        dialog.finished.connect(
+            lambda *_: setattr(self, 'background_app_menu', None)
+            if getattr(self, 'background_app_menu', None) is dialog else None
+        )
+
+        main_layout = QVBoxLayout(dialog)
+        main_layout.setContentsMargins(0, 0, 0, 0)
+        main_layout.addWidget(container)
+        dialog.adjustSize()
+        # 定位到按钮正上方
+        try:
+            btn_pos = btn.mapToGlobal(QPoint(0, 0))
+            screen_rect = QApplication.primaryScreen().geometry()
+            x = btn_pos.x() + (btn.width() - dialog.width()) // 2
+            y = btn_pos.y() - dialog.height() - int(10 * scale)
+            x = max(screen_rect.left(), min(x, screen_rect.right() - dialog.width()))
+            y = max(screen_rect.top(), y)
+            dialog.move(x, y)
+        except Exception:
+            pass
+
+        self.background_app_menu = dialog
+        dialog.show()
+        dialog.raise_()
+        self.ignore_input_until = _get_ticks() + 300
+
+    def _add_background_app_as_tool(self, exe_path):
+        """把指定 exe 添加为工具（在 ./morefloder 下创建快捷方式）"""
+        try:
+            exe_path = os.path.abspath(exe_path)
+            if not exe_path or not os.path.exists(exe_path):
+                return
+            tool_dir = './morefloder'
+            if not os.path.exists(tool_dir):
+                os.makedirs(tool_dir)
+            tool_name = os.path.splitext(os.path.basename(exe_path))[0]
+            shortcut_path = os.path.join(tool_dir, tool_name + ".lnk")
+            shell = win32com.client.Dispatch("WScript.Shell")
+            shortcut = shell.CreateShortCut(shortcut_path)
+            shortcut.TargetPath = exe_path
+            shortcut.WorkingDirectory = os.path.dirname(exe_path)
+            shortcut.save()
+            # 放到最近使用首位，保证工具列表中靠前显示
+            if "more_last_used" not in settings:
+                settings["more_last_used"] = []
+            if tool_name in settings["more_last_used"]:
+                settings["more_last_used"].remove(tool_name)
+            settings["more_last_used"].insert(0, tool_name)
+            with open(settings_path, "w", encoding="utf-8") as f:
+                json.dump(settings, f, indent=4)
+            load_morefloder_shortcuts()
+            try:
+                self.update_background_buttons()
+            except Exception:
+                pass
+            _ToastOverlay(self.tr("已添加为工具：%1").replace("%1", tool_name), self).show()
+        except Exception as e:
+            print(f"添加为工具失败: {e}")
+
+    def _open_app_folder_picker(self, exe_path):
+        """打开应用内文件选择器并定位到该 exe 所在目录"""
+        try:
+            folder = os.path.dirname(os.path.abspath(exe_path)) if exe_path else ""
+            if not folder or not os.path.isdir(folder):
+                folder = None
+            manager = FileDialogManager(self, scale_factor=self.scale_factor, start_path=folder)
+            manager.dialog.setWindowTitle(self.tr("浏览应用目录"))
+            manager.dialog.finished.connect(
+                lambda *_: setattr(self, 'file_dialog_manager', None)
+            )
+            self.file_dialog_manager = manager
+            manager.show_dialog()
+        except Exception as e:
+            print(f"打开应用目录失败: {e}")
+
+    def _find_qsaa_main_py(self):
+        """定位 qsaa 的 main.py：优先 e:\\qsaa，其次 e:\\QuickStreamAppAdd 等同级目录"""
+        env_path = (os.environ.get("QSAA_MAIN_PY") or "").strip()
+        if env_path and os.path.isfile(env_path):
+            return env_path
+        bases = []
+        for path in (globals().get('__file__'), sys.executable, os.getcwd()):
+            try:
+                if path:
+                    bases.append(os.path.dirname(os.path.abspath(path)))
+            except Exception:
+                continue
+        candidates = []
+        for base in bases:
+            for folder in ('qsaa', 'QuickStreamAppAdd'):
+                candidates.append(os.path.join(base, folder, 'main.py'))
+                candidates.append(os.path.join(os.path.dirname(base), folder, 'main.py'))
+        candidates.append(os.path.join('E:\\qsaa', 'main.py'))
+        candidates.append(os.path.join('E:\\QuickStreamAppAdd', 'main.py'))
+        for candidate in candidates:
+            if os.path.isfile(candidate):
+                return os.path.abspath(candidate)
+        return None
+
+    def _find_qsaa_python(self, qsaa_main_py):
+        """为 qsaa 的 main.py 选择一个可用的 Python 解释器"""
+        exe = sys.executable or ""
+        if exe and os.path.basename(exe).lower().startswith('python'):
+            return exe
+        qsaa_dir = os.path.dirname(qsaa_main_py)
+        for folder in (qsaa_dir, os.path.dirname(qsaa_dir)):
+            for name in ('python.exe', 'pythonw.exe'):
+                candidate = os.path.join(folder, name)
+                if os.path.isfile(candidate):
+                    return candidate
+        for name in ('python', 'python3'):
+            candidate = shutil.which(name)
+            if candidate:
+                return candidate
+        return None
+
+    def _add_background_app_as_game(self, exe_path):
+        """把指定 exe 添加为游戏：子进程调用 qsaa 的 --add-exe（无界面、封面用 exe 图标）"""
+        try:
+            if not exe_path:
+                return
+            exe_path = os.path.abspath(exe_path)
+            if not os.path.exists(exe_path):
+                return
+            running = getattr(self, '_qsaa_add_proc', None)
+            if running is not None and running.poll() is None:
+                _ToastOverlay(self.tr("正在添加为游戏，请稍候"), self).show()
+                return
+
+            qsaa_main = self._find_qsaa_main_py()
+            if qsaa_main:
+                python_exe = self._find_qsaa_python(qsaa_main)
+                if not python_exe:
+                    _ToastOverlay(self.tr("未找到可用的 Python 解释器"), self).show()
+                    print("添加为游戏失败: 未找到可用的 Python 解释器")
+                    return
+                cmd = [python_exe, qsaa_main, "--add-exe", exe_path]
+                work_dir = os.path.dirname(qsaa_main)
+            else:
+                manager_exe = os.path.join(os.getcwd(), "SunshineAppManager.exe")
+                if not os.path.exists(manager_exe):
+                    _ToastOverlay(self.tr("未找到 qsaa 程序，无法添加为游戏"), self).show()
+                    print("添加为游戏失败: 未找到 qsaa main.py 或 SunshineAppManager.exe")
+                    return
+                cmd = [manager_exe, "--add-exe", exe_path]
+                work_dir = os.getcwd()
+
+            proc = subprocess.Popen(
+                cmd,
+                cwd=work_dir,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+            self._qsaa_add_proc = proc
+            game_name = os.path.splitext(os.path.basename(exe_path))[0]
+            _ToastOverlay(self.tr("正在添加为游戏：%1").replace("%1", game_name), self).show()
+
+            def poll_result():
+                if proc.poll() is None:
+                    QTimer.singleShot(400, poll_result)
+                    return
+                output = ""
+                try:
+                    output = (proc.communicate(timeout=5) or ("", ""))[0] or ""
+                except Exception:
+                    pass
+                self._qsaa_add_proc = None
+                if output.strip():
+                    print(f"[qsaa --add-exe] {output.strip()}")
+                if proc.returncode == 0:
+                    _ToastOverlay(self.tr("已添加为游戏：%1").replace("%1", game_name), self).show()
+                    try:
+                        self.deep_reload_games()
+                    except Exception as e:
+                        print(f"刷新游戏库失败: {e}")
+                else:
+                    _ToastOverlay(
+                        self.tr("添加为游戏失败（退出码 %1）").replace("%1", str(proc.returncode)), self
+                    ).show()
+            QTimer.singleShot(400, poll_result)
+        except Exception as e:
+            print(f"添加为游戏失败: {e}")
+
+    def _open_app_folder_picker_for_game(self, exe_path):
+        """打开应用内文件选择器（起始目录与"添加为工具"一致），选中后添加为游戏"""
+        try:
+            folder = os.path.dirname(os.path.abspath(exe_path)) if exe_path else ""
+            if not folder or not os.path.isdir(folder):
+                folder = None
+            manager = FileDialogManager(self, scale_factor=self.scale_factor, start_path=folder)
+            manager.dialog.setWindowTitle(self.tr("选择要添加为游戏的应用"))
+            manager.file_selected.connect(self._add_background_app_as_game)
+            manager.dialog.finished.connect(
+                lambda *_: setattr(self, 'file_dialog_manager', None)
+            )
+            self.file_dialog_manager = manager
+            manager.show_dialog()
+        except Exception as e:
+            print(f"打开应用目录失败: {e}")
+
     def create_extra_background_buttons(self):
         """为超过3个的后台应用在 left_label 后面创建按钮"""
         # 确保texta_layout和left_label已经初始化
@@ -15262,9 +16888,9 @@ class GameSelector(QWidget):
                 def show_all_apps():
                     self.hide_window()
                     # 模拟 Win + Tab
-                    pyautogui.keyDown('win')
-                    pyautogui.press('tab')
-                    pyautogui.keyUp('win')
+                    _native_key_down('win')
+                    _native_press('tab')
+                    _native_key_up('win')
 
                 show_all_btn.clicked.connect(show_all_apps)
             else:
@@ -15483,9 +17109,9 @@ class GameSelector(QWidget):
         def update_highlight():
             for i, btn in enumerate(dialog.buttons):
                 if i == dialog.current_index:
-                    btn.setStyleSheet(btn.styleSheet().replace("background-color: #444444;", "background-color: #2E7D9B; border: 2px solid #93ffff;").replace("background-color: #5f5f5f;", "background-color: #2E7D9B; border: 2px solid #93ffff;"))
+                    btn.setStyleSheet(btn.styleSheet().replace("background-color: #444444;", "background-color: #2E7D9B; border: 2px solid #25ade7;").replace("background-color: #5f5f5f;", "background-color: #2E7D9B; border: 2px solid #25ade7;"))
                 else:
-                    btn.setStyleSheet(btn.styleSheet().replace("background-color: #2E7D9B; border: 2px solid #93ffff;", "background-color: #444444;").replace("background-color: #2E7D9B; border: 2px solid #93ffff;", "background-color: #5f5f5f;"))
+                    btn.setStyleSheet(btn.styleSheet().replace("background-color: #2E7D9B; border: 2px solid #25ade7;", "background-color: #444444;").replace("background-color: #2E7D9B; border: 2px solid #25ade7;", "background-color: #5f5f5f;"))
         dialog.update_highlight = update_highlight
         dialog.update_highlight()
 
@@ -15654,7 +17280,7 @@ class GameSelector(QWidget):
                 if eff is None:
                     try:
                         eff = QtWidgets.QGraphicsDropShadowEffect(clicked_btn)
-                        eff.setColor(QColor("#93ffff"))
+                        eff.setColor(QColor("#25ade7"))
                         eff.setBlurRadius(10)
                         eff.setOffset(0, 0)
                         clicked_btn.setGraphicsEffect(eff)
@@ -15735,6 +17361,12 @@ class GameSelector(QWidget):
                 if app["name"] == game["name"]:
                     game_path = app["path"]
                     break
+            mapping_enabled = game_name in settings.get("on_mapping_clicked", [])
+            mapping_profile = settings.get("controller_keyboard_mappings", {}).get(
+                game_name, DEFAULT_GAMEPAD_KEYBOARD_MAPPING)
+            mouse_stick = settings.get("controller_mouse_sticks", {}).get(game_name)
+            self.controller_thread.set_keyboard_mapping(
+                game_name if mapping_enabled else None, mapping_profile, mouse_stick)
             if not settings.get("skip_minimize_on_game_open", False):
                 self.hide_window()
             QTimer.singleShot(100, lambda: self.restore_window(game_path))
@@ -15764,9 +17396,16 @@ class GameSelector(QWidget):
         self.reload_interface()
         self.sync_game_order_to_sunshine()
         self.ignore_input_until = _get_ticks() + 1000
-        # 新增：如果该游戏在 on_mapping_clicked 里，自动开启鼠标映射
-        if "on_mapping_clicked" in settings and game_name in settings["on_mapping_clicked"]:
-            self.mouse_simulation()
+        # 启用手柄键盘映射；轮询线程会在目标游戏前台时执行按键按下/释放。
+        mapping_enabled = game_name in settings.get("on_mapping_clicked", [])
+        mapping_profile = settings.get("controller_keyboard_mappings", {}).get(
+            game_name, DEFAULT_GAMEPAD_KEYBOARD_MAPPING)
+        mouse_stick = settings.get("controller_mouse_sticks", {}).get(game_name)
+        self.controller_thread.set_keyboard_mapping(
+            game_name if mapping_enabled else None, mapping_profile, mouse_stick)
+        # 保留原有鼠标模拟：游戏启动流程执行后自动呼出，避免阻塞 run_as_user。
+        if game_name in settings.get("launcher_mouse_assist_games", []):
+            QTimer.singleShot(100, self.mouse_simulation)
         # 启动关联工具（避免重复启动）
         for item in settings.get("custom_tools", []):
             if item["name"] == game_name:
@@ -15912,7 +17551,7 @@ class GameSelector(QWidget):
                 win32com.client.Dispatch("shell.application").ToggleDesktop()
             except Exception:
                 try:
-                    pyautogui.hotkey('win', 'd')
+                    _native_hotkey('win', 'd')
                 except Exception:
                     pass
             # Win+D 后 shell 会重申"屏幕-任务栏"工作区，延迟补回全屏工作区
@@ -15962,17 +17601,17 @@ class GameSelector(QWidget):
             self.show_window()
             result = ctypes.windll.user32.SetForegroundWindow(hwnd)
             # 设置右下角坐标
-            screen_width, screen_height = pyautogui.size()
+            screen_width, screen_height = _native_screen_size()
             right_bottom_x = screen_width - 1  # 最右边
             right_bottom_y = screen_height - 1  # 最底部
-            pyautogui.moveTo(right_bottom_x, right_bottom_y)
+            _native_move_to(right_bottom_x, right_bottom_y)
             QTimer.singleShot(200, lambda: (
                 print("窗口已成功带到前台") if result else (
                     print("未能将窗口带到前台，正在尝试设置为最上层"),
                     SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE),
                     hide_taskbar() if self.killexplorer == False else None,
                     time.sleep(0.2),
-                    pyautogui.rightClick(right_bottom_x, right_bottom_y),
+                    _native_right_click(right_bottom_x, right_bottom_y),
                     show_taskbar() if self.killexplorer == False else None,
                     SetWindowPos(hwnd, -2, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE),
                     self.update_highlight()
@@ -16015,6 +17654,17 @@ class GameSelector(QWidget):
                 return
         except RuntimeError:
             pass
+
+        # 后台应用菜单（START 键/鼠标右键弹出）是独立顶层窗口，必须在
+        # gsfocus() 的“非主界面即拦截”分支前转发，否则菜单内的方向键/A/B 无响应
+        try:
+            bg_menu = getattr(self, 'background_app_menu', None)
+            if bg_menu is not None and bg_menu.isVisible():
+                bg_menu.handle_gamepad_input(action)
+                self.ignore_input_until = _get_ticks() + 200
+                return
+        except RuntimeError:
+            self.background_app_menu = None
 
         # 如果在屏蔽输入的时间段内，则不处理（方向键除外）
         if current_time < self.ignore_input_until and not is_direction:
@@ -16282,6 +17932,18 @@ class GameSelector(QWidget):
         except RuntimeError:
             self.active_dialog = None
 
+        # 手柄映射页/键位捕获弹窗是独立顶层模态窗口；打开后前台 HWND 不再是主窗口
+        # GSHWND。必须在 gsfocus() 的“非主界面即拦截”分支前转发，否则手柄事件会被
+        # 下面的 not gsfocus() 分支整段吞掉，弹窗内的方向键和 A/B/X 都无响应。
+        try:
+            modal_dialog = QApplication.activeModalWidget()
+            if isinstance(modal_dialog, (GamepadKeyboardMappingDialog, KeyboardKeyCaptureDialog)):
+                modal_dialog.handle_gamepad_input(action)
+                self.ignore_input_until = _get_ticks() + 200
+                return
+        except RuntimeError:
+            pass
+
         if not self.gsfocus():  # 检测当前窗口是否为游戏选择界面
             # 按键长按超过800ms时不触发，直到抬起才return
             if action == 'GUIDE':
@@ -16522,7 +18184,7 @@ class GameSelector(QWidget):
                 self.switch_all_buttons_to_background_mode()
             else:
                 if settings.get('open_quick_settings_on_bottom_down', False):
-                    pyautogui.hotkey('win', 'a')
+                    _native_hotkey('win', 'a')
         elif action == 'UP' and firstinput and self.current_section == 0 and self.more_section == 0:
             self.show_more_window()  # 打开悬浮窗
             self.ignore_input_until = current_time + 400
@@ -16535,7 +18197,7 @@ class GameSelector(QWidget):
                 self.ignore_input_until = _get_ticks() + 500 
                 #self.exitdef()  # 退出程序
                 self.hide_window()
-                pyautogui.hotkey('win', 'd')
+                _native_hotkey('win', 'd')
                 return
             elif action in ('LB', 'RB'):
                 # 组合键逻辑已在 gsfocus False 块内处理，此处（gsfocus True）直接调节音量
@@ -16588,6 +18250,8 @@ class GameSelector(QWidget):
                 elif action == 'X':  # X键开悬浮窗
                     self.control_buttons[self.current_index].click()
                     QTimer.singleShot(210, self.mouse_simulation)
+                elif action == 'START':  # START键打开后台应用菜单
+                    self.show_background_app_menu(self.current_index)
                 elif action == 'Y':
                     self.on_favorite_button_clicked()
                 elif action == 'B':
@@ -17034,9 +18698,6 @@ class GameSelector(QWidget):
                             text-align: center;
                             padding: 0;
                         }}
-                        QPushButton:hover {{
-                            border: {int(2 * self.scale_factor2)}px solid #888888;
-                        }}
                     """)
                     
                     # 更新按钮内的标签
@@ -17077,6 +18738,7 @@ class GameSelector(QWidget):
                     
                     # 重新加载并缩放图像
                     pixmap = QPixmap(image_path).scaled(int(200 * self.scale_factor2), int(267 * self.scale_factor2), Qt.KeepAspectRatio, Qt.SmoothTransformation)
+                    pixmap = self._rounded_cover_pixmap(pixmap, int(10 * self.scale_factor2))
                     icon = QIcon(pixmap)
                     button.setIcon(icon)
                     button.setIconSize(pixmap.size())
@@ -17100,9 +18762,6 @@ class GameSelector(QWidget):
                     border: {int(2 * self.scale_factor)}px solid #444444;
                     color: white;
                     font-size: {int(30 * self.scale_factor)}px;
-                }}
-                QPushButton:hover {{
-                    border: {int(2 * self.scale_factor)}px solid #888888;
                 }}
             """)
         
@@ -17735,14 +19394,243 @@ class GameControllerThread(QThread):
         # START 键按下沿检测：按住时轮询会每帧触发，若详情页加载慢，
         # 队列里堆积的重复 START 会把刚打开的游戏详情窗口直接关掉。
         self._start_pressed_state = {}
+        self._keyboard_mapping_game = None
+        self._keyboard_mapping = {}
+        self._mouse_stick = None
+        self._mapped_keys_down = set()
+        self._keyboard_mapping_active = False
+        self._mouse_move_residual_x = 0.0
+        self._mouse_move_residual_y = 0.0
+        self._foreground_match_cache_key = None
+        self._foreground_match_cache_result = False
+        self._foreground_match_cache_time = 0.0
 
     def set_ui_visible(self, visible):
         """供主窗口在 show/hide 时切换轮询频率"""
         self._ui_visible = bool(visible)
 
+    def set_keyboard_mapping(self, game_name, mapping=None, mouse_stick=None):
+        """切换当前游戏的手柄键盘/鼠标配置；传 None 可停止映射。"""
+        self._release_mapped_keys()
+        self._keyboard_mapping_game = game_name
+        self._keyboard_mapping = {}
+        if game_name:
+            for action, key_name in (mapping or {}).items():
+                key_name = str(key_name).lower()
+                if (action in GAMEPAD_ACTION_LABELS
+                        and (_mapping_key_virtual_key(key_name) is not None
+                             or key_name in MOUSE_INPUT_LABELS)):
+                    self._keyboard_mapping[action] = key_name
+        self._mouse_stick = mouse_stick if game_name and mouse_stick in ('left', 'right') else None
+        self._keyboard_mapping_active = False
+        self._mouse_move_residual_x = 0.0
+        self._mouse_move_residual_y = 0.0
+        self._foreground_match_cache_key = None
+        self._foreground_match_cache_result = False
+        self._foreground_match_cache_time = 0.0
+
+    def _mapping_input_down(self, input_name):
+        if input_name in MOUSE_BUTTON_INPUTS:
+            _send_mapped_mouse_button_event(input_name, key_up=False)
+        elif input_name in MOUSE_SCROLL_INPUTS:
+            _send_mapped_wheel_event(input_name)
+        else:
+            _send_mapped_keyboard_event(input_name, key_up=False)
+
+    def _mapping_input_up(self, input_name):
+        if input_name in MOUSE_BUTTON_INPUTS:
+            _send_mapped_mouse_button_event(input_name, key_up=True)
+        elif input_name not in MOUSE_SCROLL_INPUTS:
+            _send_mapped_keyboard_event(input_name, key_up=True)
+
+    def _release_mapped_keys(self):
+        for key_name in list(self._mapped_keys_down):
+            try:
+                self._mapping_input_up(key_name)
+            except Exception:
+                pass
+        self._mapped_keys_down.clear()
+        self._mouse_move_residual_x = 0.0
+        self._mouse_move_residual_y = 0.0
+
+    def _keyboard_target_foreground(self, game_name):
+        """只在目标游戏位于前台时注入按键，避免影响其他窗口。"""
+        try:
+            hwnd = win32gui.GetForegroundWindow()
+            if not hwnd:
+                return False
+            _, pid = win32process.GetWindowThreadProcessId(hwnd)
+            cache_key = (game_name, int(hwnd), int(pid))
+            now = time.monotonic()
+            if (self._foreground_match_cache_key == cache_key
+                    and now - self._foreground_match_cache_time < 1.0):
+                return self._foreground_match_cache_result
+            result = _foreground_pid_matches_game(pid, game_name, valid_apps)
+            self._foreground_match_cache_key = cache_key
+            self._foreground_match_cache_result = bool(result)
+            self._foreground_match_cache_time = now
+            return bool(result)
+        except Exception:
+            # 查询失败时不使用旧缓存放行，避免把输入注入未知窗口。
+            self._foreground_match_cache_key = None
+            self._foreground_match_cache_result = False
+            self._foreground_match_cache_time = 0.0
+            return False
+
+    def _reset_navigation_state(self):
+        for controller_data in self.controllers.values():
+            for state in controller_data.get('repeat', {}).get('dirs', {}).values():
+                state.update({'pressed': False, 'next_time': 0, 'first_sent': False, 'edge_sent': False})
+        self._start_pressed_state.clear()
+
+    def _read_keyboard_action_states(self):
+        states = {action: False for action in GAMEPAD_ACTION_LABELS}
+        button_attrs = {
+            'A': 'button_a', 'B': 'button_b', 'X': 'button_x', 'Y': 'button_y',
+            'LB': 'left_bumper', 'RB': 'right_bumper', 'BACK': 'back',
+            'START': 'start', 'GUIDE': 'guide', 'LS': 'left_stick_in', 'RS': 'right_stick_in',
+        }
+        for controller_data in list(self.controllers.values()):
+            try:
+                controller = controller_data['controller']
+                controller_mapping = controller_data['mapping']
+                buttons = [controller.get_button(i) for i in range(controller.get_numbuttons())]
+
+                def button_down(attr_name):
+                    index = getattr(controller_mapping, attr_name, None)
+                    return index is not None and 0 <= index < len(buttons) and bool(buttons[index])
+
+                for action, attr_name in button_attrs.items():
+                    states[action] = states[action] or button_down(attr_name)
+
+                for action, attr_name in (('DPAD_UP', 'dpad_up'), ('DPAD_DOWN', 'dpad_down'),
+                                          ('DPAD_LEFT', 'dpad_left'), ('DPAD_RIGHT', 'dpad_right')):
+                    states[action] = states[action] or button_down(attr_name)
+                if controller.get_numhats() > 0:
+                    hat_x, hat_y = controller.get_hat(0)
+                    states['DPAD_UP'] = states['DPAD_UP'] or hat_y == 1
+                    states['DPAD_DOWN'] = states['DPAD_DOWN'] or hat_y == -1
+                    states['DPAD_LEFT'] = states['DPAD_LEFT'] or hat_x == -1
+                    states['DPAD_RIGHT'] = states['DPAD_RIGHT'] or hat_x == 1
+
+                axis_count = controller.get_numaxes()
+
+                def axis_value(index):
+                    return controller.get_axis(index) if 0 <= index < axis_count else 0.0
+
+                left_x = axis_value(controller_mapping.left_stick_x)
+                left_y = axis_value(controller_mapping.left_stick_y)
+                right_x = axis_value(controller_mapping.right_stick_x)
+                right_y = axis_value(controller_mapping.right_stick_y)
+                threshold = 0.55
+                states['L_UP'] = states['L_UP'] or left_y < -threshold
+                states['L_DOWN'] = states['L_DOWN'] or left_y > threshold
+                states['L_LEFT'] = states['L_LEFT'] or left_x < -threshold
+                states['L_RIGHT'] = states['L_RIGHT'] or left_x > threshold
+                states['R_UP'] = states['R_UP'] or right_y < -threshold
+                states['R_DOWN'] = states['R_DOWN'] or right_y > threshold
+                states['R_LEFT'] = states['R_LEFT'] or right_x < -threshold
+                states['R_RIGHT'] = states['R_RIGHT'] or right_x > threshold
+                # 避开已分配给摇杆的轴；Xbox 默认配置中的 LT=2 与右摇杆冲突时改用轴 4。
+                stick_axes = {controller_mapping.left_stick_x, controller_mapping.left_stick_y,
+                              controller_mapping.right_stick_x, controller_mapping.right_stick_y}
+                lt_axis = controller_mapping.left_trigger
+                rt_axis = controller_mapping.right_trigger
+                if lt_axis in stick_axes:
+                    lt_axis = 4 if 4 not in stick_axes else -1
+                if rt_axis in stick_axes:
+                    rt_axis = 5 if 5 not in stick_axes else -1
+                states['LT'] = states['LT'] or axis_value(lt_axis) > 0.6
+                states['RT'] = states['RT'] or axis_value(rt_axis) > 0.6
+            except Exception:
+                continue
+        return states
+
+    def _move_mapped_mouse(self):
+        if not self._mouse_stick:
+            return
+        best_x = best_y = 0.0
+        best_magnitude = 0.15
+        for controller_data in list(self.controllers.values()):
+            try:
+                controller = controller_data['controller']
+                controller_mapping = controller_data['mapping']
+                if self._mouse_stick == 'left':
+                    x_axis = controller_mapping.left_stick_x
+                    y_axis = controller_mapping.left_stick_y
+                else:
+                    x_axis = controller_mapping.right_stick_x
+                    y_axis = controller_mapping.right_stick_y
+                if max(x_axis, y_axis) >= controller.get_numaxes():
+                    continue
+                x_value = controller.get_axis(x_axis)
+                y_value = controller.get_axis(y_axis)
+                magnitude = math.hypot(x_value, y_value)
+                if magnitude > best_magnitude:
+                    best_x, best_y = x_value, y_value
+                    best_magnitude = magnitude
+            except Exception:
+                continue
+        if best_magnitude <= 0.15:
+            self._mouse_move_residual_x = 0.0
+            self._mouse_move_residual_y = 0.0
+            return
+
+        # 摇杆小偏移时单轮可能不足 1 个计数，保留小数余数，避免慢推视角完全不动。
+        self._mouse_move_residual_x += best_x * 12
+        self._mouse_move_residual_y += best_y * 12
+        move_x = int(self._mouse_move_residual_x)
+        move_y = int(self._mouse_move_residual_y)
+        self._mouse_move_residual_x -= move_x
+        self._mouse_move_residual_y -= move_y
+        if move_x != 0 or move_y != 0:
+            _send_relative_mouse_move(move_x, move_y)
+
+    def _process_keyboard_mapping(self):
+        # 原鼠标模拟运行时独占手柄，避免与新键盘/鼠标映射同时注入输入。
+        if getattr(self.parent, 'is_mouse_simulation_running', False):
+            self._release_mapped_keys()
+            self._keyboard_mapping_active = False
+            return bool(self._keyboard_mapping_game)
+        game_name = self._keyboard_mapping_game
+        if not game_name or not self._keyboard_target_foreground(game_name):
+            self._release_mapped_keys()
+            self._keyboard_mapping_active = False
+            return False
+        if not self._keyboard_mapping_active:
+            self._reset_navigation_state()
+            self._keyboard_mapping_active = True
+
+        states = self._read_keyboard_action_states()
+        if self._mouse_stick:
+            directions = (('L_UP', 'L_DOWN', 'L_LEFT', 'L_RIGHT') if self._mouse_stick == 'left'
+                          else ('R_UP', 'R_DOWN', 'R_LEFT', 'R_RIGHT'))
+            for action in directions:
+                states[action] = False
+        desired_inputs = {key_name for action, key_name in self._keyboard_mapping.items()
+                          if states.get(action)}
+        for input_name in self._mapped_keys_down - desired_inputs:
+            try:
+                self._mapping_input_up(input_name)
+            except Exception:
+                pass
+            self._mapped_keys_down.discard(input_name)
+        for input_name in desired_inputs - self._mapped_keys_down:
+            try:
+                self._mapping_input_down(input_name)
+                self._mapped_keys_down.add(input_name)
+            except Exception:
+                pass
+        self._move_mapped_mouse()
+        # 未绑定 Guide 时保留原有的返回启动器功能。
+        if states.get('GUIDE') and 'GUIDE' not in self._keyboard_mapping:
+            self.gamepad_signal.emit('GUIDE')
+        return True
+
     def stop(self):
         """停止线程"""
         self._running = False
+        self._release_mapped_keys()
         
     # ---- DAS / ARR repeat helpers ----
     def _init_repeat_state_for_controller(self, instance_id):
@@ -17841,6 +19729,11 @@ class GameControllerThread(QThread):
                                 del self.direction_states[event.instance_id]
                         except Exception:
                             pass
+
+                # 游戏位于前台且已启用映射时，输入只转发为键盘，不再操作启动器 UI。
+                if self._process_keyboard_mapping():
+                    time.sleep(0.01)
+                    continue
 
                 # 处理所有已连接手柄的输入
                 for controller_data in self.controllers.values():
@@ -17965,11 +19858,12 @@ class CustomFilePickerDialog(QDialog):
     file_selected = pyqtSignal(str)
     dialog_closed = pyqtSignal()
     
-    def __init__(self, parent=None, scale_factor=1.0, file_types=None):
+    def __init__(self, parent=None, scale_factor=1.0, file_types=None, start_path=None):
         super().__init__(parent)
         self.setAttribute(Qt.WA_DeleteOnClose)
         self.scale_factor = scale_factor
         self.file_types = file_types or ['.exe', '.lnk']
+        self.start_path = start_path  # 指定初始定位目录，None 时使用默认路径
         
         self.setWindowTitle(self.tr("选择要启动的文件"))
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.Dialog | Qt.WindowStaysOnTopHint)
@@ -17991,7 +19885,7 @@ class CustomFilePickerDialog(QDialog):
         # 初始化UI
         self.init_ui()
         self.build_sidebar()
-        self.navigate_to(self.get_initial_path())
+        self.navigate_to(self.start_path if self.start_path else self.get_initial_path())
         
     def init_ui(self):
         """初始化UI"""
@@ -18005,7 +19899,7 @@ class CustomFilePickerDialog(QDialog):
         sidebar_layout.setSpacing(int(5 * self.scale_factor))
         
         sidebar_label = QLabel(self.tr("快速访问"))
-        sidebar_label.setStyleSheet(f"color: #93ffff; font-size: {int(14 * self.scale_factor)}px; font-weight: bold;")
+        sidebar_label.setStyleSheet(f"color: #25ade7; font-size: {int(14 * self.scale_factor)}px; font-weight: bold;")
         sidebar_layout.addWidget(sidebar_label)
         
         self.sidebar_list = QListWidget()
@@ -18105,8 +19999,8 @@ class CustomFilePickerDialog(QDialog):
             }}
             QListWidget::item:selected {{
                 background-color: #2E7D9B;
-                color: #93ffff;
-                border: 1px solid #93ffff;
+                color: #25ade7;
+                border: 1px solid #25ade7;
             }}
             QListWidget::item:hover {{
                 background-color: #444444;
@@ -18131,8 +20025,8 @@ class CustomFilePickerDialog(QDialog):
             }}
             QListWidget::item:selected {{
                 background-color: #2E7D9B;
-                color: #93ffff;
-                border: 1px solid #93ffff;
+                color: #25ade7;
+                border: 1px solid #25ade7;
             }}
             QListWidget::item:hover {{
                 background-color: #444444;
@@ -18420,14 +20314,14 @@ class CustomFilePickerDialog(QDialog):
         if focus_area == -1:
             # 侧边栏高亮（替换 border: 1px solid #555555; 为高亮色）
             self.sidebar_list.setStyleSheet(
-                self.get_sidebar_qss().replace("border: 1px solid #555555;", "border: 2px solid #93ffff;")
+                self.get_sidebar_qss().replace("border: 1px solid #555555;", "border: 2px solid #25ade7;")
             )
             self.file_list_widget.setStyleSheet(self.get_file_list_qss())
         else:
             # 文件列表高亮
             self.sidebar_list.setStyleSheet(self.get_sidebar_qss())
             self.file_list_widget.setStyleSheet(
-                self.get_file_list_qss().replace("border: 1px solid #555555;", "border: 2px solid #93ffff;")
+                self.get_file_list_qss().replace("border: 1px solid #555555;", "border: 2px solid #25ade7;")
             )
     
     def move_file_selection(self, offset):
@@ -18459,10 +20353,11 @@ class FileDialogManager(QObject):
     file_selected = pyqtSignal(str)
     dialog_closed = pyqtSignal()
 
-    def __init__(self, parent=None, scale_factor=1.0):
+    def __init__(self, parent=None, scale_factor=1.0, start_path=None):
         super().__init__(parent)
         self.parent_widget = parent
         self.scale_factor = scale_factor
+        self.start_path = start_path
         self.dialog = None
         self._create_dialog()
 
@@ -18471,7 +20366,8 @@ class FileDialogManager(QObject):
         self.dialog = CustomFilePickerDialog(
             parent=self.parent_widget,
             scale_factor=self.scale_factor,
-            file_types=['.exe', '.lnk']
+            file_types=['.exe', '.lnk'],
+            start_path=self.start_path
         )
         self.dialog.setWindowModality(Qt.ApplicationModal)
         
@@ -20094,7 +21990,7 @@ class FloatingWindow(QWidget):
             self.current_index = len(current_tab_buttons) - 1
         
         # 根据是否处于字母表模式选择边框颜色
-        border_color = "#808080" if self.in_alphabet_mode else "#93ffff"
+        border_color = "#808080" if self.in_alphabet_mode else "#25ade7"
         
         # 删除模式下使用红色边框
         if self.in_delete_mode:
@@ -20535,7 +22431,7 @@ class SettingsWindow(QWidget):
                     background-color: #3d3d3d;
                 }}
                 QPushButton:checked {{
-                    border: {int(2 * scale)}px solid #00bfff;
+                    border: {int(2 * scale)}px solid #25ade7;
                     background-color: #1e3a5f;
                 }}
             """)
@@ -20618,7 +22514,7 @@ class SettingsWindow(QWidget):
         self.restart_button.setStyleSheet(f"""
             QPushButton {{
                 background-color: transparent;
-                color: #00bfff;
+                color: #25ade7;
                 text-align: left;
                 padding: {int(16 * scale)}px 0;
                 border: none;
@@ -20636,7 +22532,7 @@ class SettingsWindow(QWidget):
         self.refresh_button.setStyleSheet(f"""
             QPushButton {{
                 background-color: transparent;
-                color: #00bfff;
+                color: #25ade7;
                 text-align: left;
                 padding: {int(16 * scale)}px 0;
                 border: none;
@@ -20782,7 +22678,7 @@ class SettingsWindow(QWidget):
             display_parts.append("+".join(self.gamepad_home_combo))
         hotkey_text = " / ".join(display_parts) if display_parts else self.tr("未设置")
         self.hotkey_label = QLabel(hotkey_text)
-        self.hotkey_label.setStyleSheet(f"color: #00bfff; font-size: {int(28 * scale)}px;")
+        self.hotkey_label.setStyleSheet(f"color: #25ade7; font-size: {int(28 * scale)}px;")
         hotkey_layout.addWidget(self.hotkey_label)
 
         self.hotkey_row_button.setStyleSheet(f"""
@@ -20819,7 +22715,7 @@ class SettingsWindow(QWidget):
         language_layout.addStretch()
 
         self.language_label = QLabel("中文" if language == "zh_CN" else "English")
-        self.language_label.setStyleSheet(f"color: #00bfff; font-size: {int(28 * scale)}px;")
+        self.language_label.setStyleSheet(f"color: #25ade7; font-size: {int(28 * scale)}px;")
         language_layout.addWidget(self.language_label)
 
         self.language_row_button.setStyleSheet(f"""
@@ -20911,7 +22807,7 @@ class SettingsWindow(QWidget):
         self.cloud_backup_manage_button.setStyleSheet(f"""
             QPushButton {{
                 background-color: transparent;
-                color: #00bfff;
+                color: #25ade7;
                 text-align: left;
                 padding: {int(16 * scale)}px 0;
                 border: none;
@@ -20947,7 +22843,7 @@ class SettingsWindow(QWidget):
 
         # ---------- 自动备份配置 ----------
         ab_label = QLabel(self.tr("自动备份"))
-        ab_label.setStyleSheet(f"color: #00bfff; font-size: {int(24 * scale)}px; border: none; background: transparent;")
+        ab_label.setStyleSheet(f"color: #25ade7; font-size: {int(24 * scale)}px; border: none; background: transparent;")
         layout.addWidget(ab_label)
 
         ab_desc = QLabel(self.tr("游戏关闭后自动上传存档到 WebDAV。需游戏有备份路径且游玩时长达到设定值。"))
@@ -21002,7 +22898,7 @@ class SettingsWindow(QWidget):
         self.ab_game_list.setStyleSheet(f"""
             QListWidget {{ color: #ddd; background-color: #1c1c1c; border: 1px solid #444; border-radius: 6px; padding: {int(6 * scale)}px; }}
             QListWidget::item {{ padding: {int(8 * scale)}px; border-radius: 4px; }}
-            QListWidget::item:selected {{ background-color: #93ffff; color: #222; }}
+            QListWidget::item:selected {{ background-color: #25ade7; color: #222; }}
         """)
         mao_touch_enable_itemview(self.ab_game_list)
         # 填充游戏列表
@@ -21079,9 +22975,14 @@ class SettingsWindow(QWidget):
     def open_cloud_backup_manager(self):
         """打开云端存档主管理窗口"""
         try:
-            win = CloudBackupWindow(parent=self.parent_window, mode="manage", game_name=None)
+            selector = self.parent_window
+            win = CloudBackupWindow(parent=selector, mode="manage", game_name=None)
             win.setAttribute(Qt.WA_DeleteOnClose)
             self._cloud_backup_window = win  # 防止被GC
+            # GameSelector 的手柄路由只识别自身持有的云端窗口引用；从设置页打开时也要登记，
+            # 否则手柄事件会继续发给设置弹窗，云端窗口内的复选框无法用手柄操作。
+            if selector is not None:
+                selector._cloud_backup_window = win
             win.show()
         except Exception as e:
             QMessageBox.warning(self, self.tr("打开失败"), str(e))
@@ -21250,7 +23151,7 @@ class SettingsWindow(QWidget):
         row1_layout.addStretch()
 
         self.buttonsindexset_label = QLabel(f"{self.parent_window.buttonsindexset}")
-        self.buttonsindexset_label.setStyleSheet(f"color: #00bfff; font-size: {int(28 * scale)}px;")
+        self.buttonsindexset_label.setStyleSheet(f"color: #25ade7; font-size: {int(28 * scale)}px;")
         row1_layout.addWidget(self.buttonsindexset_label)
 
         layout.addWidget(row1)
@@ -21274,7 +23175,7 @@ class SettingsWindow(QWidget):
         row2_layout.addStretch()
 
         self.row_count_label = QLabel(f"{self.parent_window.row_count}")
-        self.row_count_label.setStyleSheet(f"color: #00bfff; font-size: {int(28 * scale)}px;")
+        self.row_count_label.setStyleSheet(f"color: #25ade7; font-size: {int(28 * scale)}px;")
         row2_layout.addWidget(self.row_count_label)
 
         layout.addWidget(row2)
@@ -21699,11 +23600,11 @@ class SettingsWindow(QWidget):
         layout.addWidget(intro)
     
         # 手柄映射示意图
-        #'<a href="https://wwse.lanzn.com/b00uz4bjmd" style="color:#93ffff;">蓝奏（密码:85jl）</a>　|　'
+        #'<a href="https://wwse.lanzn.com/b00uz4bjmd" style="color:#25ade7;">蓝奏（密码:85jl）</a>　|　'
         title_label = QLabel(
-            '<a href="https://qm.qq.com/q/pSHQTlnbJQ" style="color:#93ffff;">QQ群</a>　|　'
-            '<a href="https://github.com/gmaox/simplenite" style="color:#93ffff;">GitHub</a>　|　'
-            '<a href="https://space.bilibili.com/258889407" style="color:#93ffff;">B站主页</a>'
+            '<a href="https://qm.qq.com/q/pSHQTlnbJQ" style="color:#25ade7;">QQ群</a>　|　'
+            '<a href="https://github.com/gmaox/simplenite" style="color:#25ade7;">GitHub</a>　|　'
+            '<a href="https://space.bilibili.com/258889407" style="color:#25ade7;">B站主页</a>'
         )
         title_label.setStyleSheet(f"color: white; font-size: {int(26 * scale)}px; ")
         title_label.setOpenExternalLinks(True)
@@ -22060,7 +23961,7 @@ class SettingsWindow(QWidget):
         current_key = settings.get("home_page_hotkey", None)
         kb_text = current_key if current_key else self.tr("未设置")
         key_label = QLabel(kb_text)
-        key_label.setStyleSheet(f"color: #00bfff; font-size: {int(18 * sf)}px;")
+        key_label.setStyleSheet(f"color: #25ade7; font-size: {int(18 * sf)}px;")
         key_label.setAlignment(Qt.AlignCenter)
         kb_row.addWidget(key_label)
 
@@ -22088,7 +23989,7 @@ class SettingsWindow(QWidget):
         current_combo = settings.get("gamepad_home_combo", [])
         combo_text = "+".join(current_combo) if current_combo else self.tr("未设置")
         combo_label = QLabel(combo_text)
-        combo_label.setStyleSheet(f"color: #00bfff; font-size: {int(18 * sf)}px;")
+        combo_label.setStyleSheet(f"color: #25ade7; font-size: {int(18 * sf)}px;")
         combo_label.setAlignment(Qt.AlignCenter)
         combo_row.addWidget(combo_label)
 
@@ -23008,11 +24909,13 @@ class SettingsWindow(QWidget):
             for widget in self.focusable_widgets:
                 if isinstance(widget, QPushButton):
                     style = widget.styleSheet()
-                    style = style.replace('border: 2px solid #00bfff;', 'border: none;')
+                    style = style.replace('border: 2px solid #25ade7;', 'border: none;')
                     style = style.replace('border: 2px solid #ff00ff;', 'border: none;')
                     widget.setStyleSheet(style)
                 elif isinstance(widget, QSlider):
                     widget.setStyleSheet("")
+                elif isinstance(widget, QCheckBox):
+                    _restore_gamepad_checkbox_focus_style(widget)
             return
 
         # 移除所有控件的焦点样式
@@ -23020,13 +24923,15 @@ class SettingsWindow(QWidget):
             if isinstance(widget, QPushButton):
                 # 移除所有边框样式
                 style = widget.styleSheet()
-                style = style.replace('border: 2px solid #00bfff;', 'border: none;')
+                style = style.replace('border: 2px solid #25ade7;', 'border: none;')
                 style = style.replace('border: 2px solid #ff00ff;', 'border: none;')
                 widget.setStyleSheet(style)
             elif isinstance(widget, QSlider):
                 # 恢复滑块的默认样式
                 widget.setStyleSheet("")
-        
+            elif isinstance(widget, QCheckBox):
+                _restore_gamepad_checkbox_focus_style(widget)
+
         # 为当前聚焦的控件添加焦点样式
         if self.focusable_widgets and 0 <= self.focused_index < len(self.focusable_widgets):
             widget = self.focusable_widgets[self.focused_index]
@@ -23041,9 +24946,12 @@ class SettingsWindow(QWidget):
                         widget.setStyleSheet(original_style)
                 else:
                     # 普通聚焦状态：蓝色边框
-                    if 'border: 2px solid #00bfff;' not in original_style:
-                        original_style = original_style.replace('border: none;', 'border: 2px solid #00bfff;')
+                    if 'border: 2px solid #25ade7;' not in original_style:
+                        original_style = original_style.replace('border: none;', 'border: 2px solid #25ade7;')
                         widget.setStyleSheet(original_style)
+            elif isinstance(widget, QCheckBox):
+                checkbox_scale = getattr(self.parent_window, "scale_factor", 1.0)
+                widget.setStyleSheet(_gamepad_checkbox_focus_qss(widget, checkbox_scale))
             elif isinstance(widget, QSlider):
                 # 为滑块添加焦点样式
                 if self.is_control_selected:
@@ -23075,15 +24983,15 @@ class SettingsWindow(QWidget):
                     widget.setStyleSheet("""
                         QSlider::groove:horizontal {
                             height: 10px;
-                            border: 1px solid #00bfff;
+                            border: 1px solid #25ade7;
                             background: qlineargradient(
                                 x1:0, y1:0, x2:1, y2:0,
-                                stop:0 #99ccff, stop:1 #00bfff
+                                stop:0 #25ade7, stop:1 #25ade7
                             );
                             border-radius: 5px;
                         }
                         QSlider::handle:horizontal {
-                            background: #00bfff;
+                            background: #25ade7;
                             border: 2px solid #ffffff;
                             width: 14px;
                             height: 14px;
@@ -23091,7 +24999,7 @@ class SettingsWindow(QWidget):
                             border-radius: 7px;
                         }
                         QSlider::chunk:horizontal {
-                            background-color: #00bfff;
+                            background-color: #25ade7;
                         }
                     """)
 
