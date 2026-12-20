@@ -184,6 +184,58 @@ def _get_ticks():
     return int(time.monotonic() * 1000)
 
 
+def _gamepad_checkbox_focus_qss(widget, scale=1.0):
+    """生成复选框的高对比度手柄焦点样式；原样式由调用方保存并在失焦时恢复。"""
+    base = getattr(widget, "_gamepad_focus_base_qss", None)
+    if base is None:
+        base = widget.styleSheet() or ""
+        try:
+            widget._gamepad_focus_base_qss = base
+        except Exception:
+            pass
+    try:
+        s = max(0.8, float(scale or 1.0))
+    except Exception:
+        s = 1.0
+    # 这些页面的复选框原样式多为“无选择器的裸 QSS”，不能直接拼到 QCheckBox 规则后，
+    # 否则 Qt 会丢弃整段样式。这里只提取字号/间距，其余在焦点态统一覆盖。
+    font_match = re.search(r"font-size\s*:\s*(\d+)\s*px", base or "")
+    font_size = int(font_match.group(1)) if font_match else max(12, int(round(16 * s)))
+    spacing_match = re.search(r"spacing\s*:\s*(\d+)\s*px", base or "")
+    spacing = int(spacing_match.group(1)) if spacing_match else max(6, int(round(8 * s)))
+    border = max(2, int(round(3 * s)))
+    radius = max(6, int(round(8 * s)))
+    pad_v = max(3, int(round(4 * s)))
+    pad_h = max(7, int(round(9 * s)))
+    indicator = max(20, int(round(24 * s)))
+    return f"""
+        QCheckBox {{
+            color: #ffffff;
+            background-color: #0b6d91;
+            border: {border}px solid #ffffff;
+            border-radius: {radius}px;
+            padding: {pad_v}px {pad_h}px;
+            font-size: {font_size}px;
+            font-weight: bold;
+            spacing: {spacing}px;
+        }}
+        QCheckBox::indicator {{
+            width: {indicator}px;
+            height: {indicator}px;
+        }}
+    """
+
+
+def _restore_gamepad_checkbox_focus_style(widget):
+    """恢复复选框进入手柄焦点前保存的样式。"""
+    base = getattr(widget, "_gamepad_focus_base_qss", None)
+    if base is not None:
+        try:
+            widget.setStyleSheet(base)
+        except Exception:
+            pass
+
+
 # 替代 _Clock()
 class _Clock:
     """简易帧率限制器，替代 _Clock()"""
@@ -5386,6 +5438,15 @@ class CloudBackupWindow(QDialog):
                 btns.append(child)
         return btns
 
+    def _cbw_current_controls(self):
+        """当前 tab 行内可被手柄聚焦的按钮和复选框（按布局/操作顺序）。"""
+        controls = self._cbw_current_buttons()
+        if self.tabs.currentIndex() == 1:
+            cb = getattr(self, "users_only_cb", None)
+            if cb is not None and cb.isVisible() and cb.isEnabled() and cb not in controls:
+                controls.append(cb)
+        return controls
+
     def _cbw_bottom_buttons(self):
         return [b for b in (self.backup_btn, self.config_btn) if b.isVisible() and b.isEnabled()]
 
@@ -5450,6 +5511,8 @@ class CloudBackupWindow(QDialog):
                     b.setStyleSheet(b._cbw_orig_qss)
                 else:
                     b.setStyleSheet(self._cbw_btn_default_qss(self._cbw_accent_for(b)))
+            for cb in page.findChildren(QCheckBox):
+                _restore_gamepad_checkbox_focus_style(cb)
         # 底部按钮
         for b in self._cbw_bottom_buttons_all():
             if hasattr(b, '_cbw_orig_qss'):
@@ -5527,12 +5590,17 @@ class CloudBackupWindow(QDialog):
             if lst is not None:
                 lst.setStyleSheet(self._cbw_list_focus_qss())
         elif self._cbw_focus in ("buttons", "bottom"):
-            btns = self._cbw_current_buttons() if self._cbw_focus == "buttons" else self._cbw_bottom_buttons()
-            if btns and 0 <= self._cbw_btn_index < len(btns):
-                b = btns[self._cbw_btn_index]
-                b.setStyleSheet(self._cbw_btn_focus_qss(self._cbw_accent_for(b)))
+            controls = self._cbw_current_controls() if self._cbw_focus == "buttons" else self._cbw_bottom_buttons()
+            if controls and not (0 <= self._cbw_btn_index < len(controls)):
+                self._cbw_btn_index = 0
+            if controls and 0 <= self._cbw_btn_index < len(controls):
+                control = controls[self._cbw_btn_index]
+                if isinstance(control, QCheckBox):
+                    control.setStyleSheet(_gamepad_checkbox_focus_qss(control, self.scale_factor))
+                else:
+                    control.setStyleSheet(self._cbw_btn_focus_qss(self._cbw_accent_for(control)))
                 try:
-                    b.setFocus()
+                    control.setFocus()
                 except Exception:
                     pass
 
@@ -5574,7 +5642,7 @@ class CloudBackupWindow(QDialog):
                 self.tabs.setCurrentIndex((tab_idx + step) % tab_count)
                 self._cbw_btn_index = 0
             elif self._cbw_focus == "buttons":
-                btns = self._cbw_current_buttons()
+                btns = self._cbw_current_controls()
                 if btns:
                     new_idx = self._cbw_btn_index + step
                     if new_idx < 0:
@@ -5593,7 +5661,7 @@ class CloudBackupWindow(QDialog):
                     new_idx = self._cbw_btn_index + step
                     if new_idx < 0:
                         self._cbw_focus = "buttons"
-                        tab_btns = self._cbw_current_buttons()
+                        tab_btns = self._cbw_current_controls()
                         self._cbw_btn_index = 0 if not tab_btns else max(0, len(tab_btns) - 1)
                     else:
                         self._cbw_btn_index = new_idx % len(btns)
@@ -5621,7 +5689,7 @@ class CloudBackupWindow(QDialog):
                 self._cbw_focus = "list"
             elif self._cbw_focus == "bottom":
                 self._cbw_focus = "buttons"
-                btns = self._cbw_current_buttons()
+                btns = self._cbw_current_controls()
                 self._cbw_btn_index = 0 if not btns else min(self._cbw_btn_index, max(0, len(btns) - 1))
             elif self._cbw_focus == "tabs":
                 pass  # tabs 已经是最上
@@ -5678,7 +5746,7 @@ class CloudBackupWindow(QDialog):
                     except Exception:
                         pass
             elif self._cbw_focus == "buttons":
-                btns = self._cbw_current_buttons()
+                btns = self._cbw_current_controls()
                 if btns and 0 <= self._cbw_btn_index < len(btns):
                     btns[self._cbw_btn_index].click()
             elif self._cbw_focus == "bottom":
@@ -6880,6 +6948,17 @@ class GamepadKeyboardMappingDialog(QDialog):
         self.focus_index = 0
         self.enable_check.setFocus()
         self._update_summary()
+        self._update_gamepad_focus_style()
+
+    def _update_gamepad_focus_style(self):
+        """复选框没有明显的 Qt focus 边框，手柄导航时单独叠加高对比高亮。"""
+        for item in self.focus_items:
+            if isinstance(item, QCheckBox):
+                _restore_gamepad_checkbox_focus_style(item)
+        if 0 <= self.focus_index < len(self.focus_items):
+            current = self.focus_items[self.focus_index]
+            if isinstance(current, QCheckBox):
+                current.setStyleSheet(_gamepad_checkbox_focus_qss(current, self.scale_factor))
 
     @staticmethod
     def _controller_name(parent):
@@ -6967,6 +7046,12 @@ class GamepadKeyboardMappingDialog(QDialog):
             elif action == 'B':
                 self._capture_dialog.reject()
             return
+        try:
+            focused_widget = QApplication.focusWidget()
+            if focused_widget in self.focus_items:
+                self.focus_index = self.focus_items.index(focused_widget)
+        except RuntimeError:
+            pass
         if _get_ticks() < self._ignore_gamepad_until:
             return
         if action == 'B':
@@ -6975,6 +7060,7 @@ class GamepadKeyboardMappingDialog(QDialog):
             self.accept()
         elif action == 'A':
             self.focus_items[self.focus_index].click()
+            self._update_gamepad_focus_style()
         elif action == 'X' and self.focus_items[self.focus_index] in self.layout_widget.buttons.values():
             action_name = next(name for name, button in self.layout_widget.buttons.items()
                                if button is self.focus_items[self.focus_index])
@@ -6985,6 +7071,7 @@ class GamepadKeyboardMappingDialog(QDialog):
             step = -1 if action in ('UP', 'LEFT') else 1
             self.focus_index = (self.focus_index + step) % len(self.focus_items)
             self.focus_items[self.focus_index].setFocus()
+            self._update_gamepad_focus_style()
             self._ignore_gamepad_until = _get_ticks() + 80
 
 
@@ -10886,13 +10973,16 @@ class SunshineAppManagerThread(QThread):
             return
         # 构建命令行参数，正确拼接每个参数
         cmdline = "SunshineAppManager.exe " + " ".join(f"\"{str(arg)}\"" for arg in self.args)
+        # Popen 用的参数列表：必须带上 self.args，否则 qsaa 只会打开主界面
+        # （--choosecover / --delete 等 CLI 模式不会生效）
+        launch_cmd = ["SunshineAppManager.exe"] + [str(arg) for arg in self.args]
 
         try:
             # 检查是否使用同级权限启动
             if settings.get("use_peer_level_launch", False):
                 try:
                     print(f"以同级权限启动: {cmdline}")
-                    proc = subprocess.Popen(["SunshineAppManager.exe"])
+                    proc = subprocess.Popen(launch_cmd)
                     proc.wait()  # 等待进程完成
                     print("SunshineAppManager.exe 已结束")
                     self.finished_signal.emit()
@@ -10930,7 +11020,7 @@ class SunshineAppManagerThread(QThread):
                     QMessageBox.warning(None, QApplication.translate("Simplenite", "权限提示（可能需要重新进入软件）"), QApplication.translate("Simplenite", "CreateProcessAsUser 失败（权限不足）。已启用同级权限启动模式规避此问题，可前往应用设置-实验性功能查看该选项详情"))
                     try:
                         print(f"以同级权限启动: {cmdline}")
-                        proc = subprocess.Popen(["SunshineAppManager.exe"])
+                        proc = subprocess.Popen(launch_cmd)
                         proc.wait()  # 等待进程完成
                         print("SunshineAppManager.exe 已结束")
                     except Exception as retry_e:
@@ -10957,6 +11047,57 @@ class SunshineOrderSyncThread(QThread):
         except Exception as e:
             ok, message = False, str(e)
         self.sync_done.emit(ok, message)
+
+
+def build_game_actions_menu(parent, game_name, has_backup, on_action, tr_func=None):
+    """构建游戏操作简略菜单。
+
+    “查看全部游戏”面板三点按钮与游戏封面右键菜单共用同一份菜单内容，
+    on_action(key) 在选中某项时被调用，key 与详情页左侧动作标识一致。
+    """
+    tr = tr_func or (lambda text: text)
+    name = str(game_name)
+    menu = QMenu(parent)
+    menu.setStyleSheet("""
+        QMenu, QMenu::item {
+            color: white;
+            background-color: #232323;
+        }
+        QMenu::item:selected,
+        QMenu QMenu::item:selected {
+            color: black;
+            background-color: #25ade7;
+        }
+    """)
+
+    def _add(text, key):
+        act = menu.addAction(text)
+        act.triggered.connect(lambda checked=False, k=key: on_action(k))
+        return act
+
+    _add(tr("同步游戏存档") if has_backup else tr("设置存档路径"), "sync")
+    if has_backup:
+        _add(tr("恢复游戏存档"), "restore")
+        _add(tr("查看存档列表"), "backup_list")
+    menu.addSeparator()
+    mapping_on = name in settings.get("on_mapping_clicked", [])
+    _add(tr("游玩时开启映射(✔)") if mapping_on else tr("游玩时开启映射(×)"), "mapping")
+    freeze_mode = settings.get("freeze_mode", {}).get(name, "跟随全局")
+    _add(tr("冻结方式(%1)").replace('%1', freeze_mode), "freeze")
+    custom_on = name in [item.get("name") for item in settings.get("custom_valid_apps", [])]
+    _add(tr("配置自定义进程(✔)") if custom_on else tr("配置自定义进程(×)"), "custom_proc")
+    tool_count = 0
+    for item in settings.get("custom_tools", []):
+        if item.get("name") == name:
+            tool_count = len(item.get("tools", []))
+            break
+    _add(tr("附加工具启动(%1)").replace('%1', str(tool_count)), "tools")
+    menu.addSeparator()
+    _add(tr("自定义封面"), "cover")
+    _add(tr("重命名游戏名称"), "rename")
+    _add(tr("打开游戏文件夹"), "open_folder")
+    _add(tr("移除游戏"), "remove")
+    return menu
 
 
 class AllGamesWindow(QWidget):
@@ -11151,48 +11292,8 @@ class AllGamesWindow(QWidget):
         name = str(game.get("name", ""))
         has_backup = bool(game.get("has_backup"))
         self._popup_menu_open = True
-        menu = QMenu(self)
-        menu.setStyleSheet("""
-            QMenu, QMenu::item {
-                color: white;
-                background-color: #232323;
-            }
-            QMenu::item:selected,
-            QMenu QMenu::item:selected {
-                color: black;
-                background-color: #25ade7;
-            }
-        """)
-
         chosen = []
-
-        def _add(text, key):
-            act = menu.addAction(text)
-            act.triggered.connect(lambda checked=False, k=key: chosen.append(k))
-            return act
-
-        _add(self.tr("同步游戏存档") if has_backup else self.tr("设置存档路径"), "sync")
-        if has_backup:
-            _add(self.tr("恢复游戏存档"), "restore")
-            _add(self.tr("查看存档列表"), "backup_list")
-        menu.addSeparator()
-        mapping_on = name in settings.get("on_mapping_clicked", [])
-        _add(self.tr("游玩时开启映射(✔)") if mapping_on else self.tr("游玩时开启映射(×)"), "mapping")
-        freeze_mode = settings.get("freeze_mode", {}).get(name, "跟随全局")
-        _add(self.tr("冻结方式(%1)").replace('%1', freeze_mode), "freeze")
-        custom_on = name in [item.get("name") for item in settings.get("custom_valid_apps", [])]
-        _add(self.tr("配置自定义进程(✔)") if custom_on else self.tr("配置自定义进程(×)"), "custom_proc")
-        tool_count = 0
-        for item in settings.get("custom_tools", []):
-            if item.get("name") == name:
-                tool_count = len(item.get("tools", []))
-                break
-        _add(self.tr("附加工具启动(%1)").replace('%1', str(tool_count)), "tools")
-        menu.addSeparator()
-        _add(self.tr("自定义封面"), "cover")
-        _add(self.tr("重命名游戏名称"), "rename")
-        _add(self.tr("打开游戏文件夹"), "open_folder")
-        _add(self.tr("移除游戏"), "remove")
+        menu = build_game_actions_menu(self, name, has_backup, chosen.append, self.tr)
 
         try:
             menu.exec_(anchor.mapToGlobal(QPoint(0, anchor.height())))
@@ -11678,6 +11779,11 @@ class GameSelector(QWidget):
             if i == 0 or i == 1 or i == 2 or i == 3:
                 # 前3个按钮为后台任务切换按钮
                 self.control_button_modes[i] = 'background'
+                # 后台应用按钮支持鼠标右键弹出菜单（与手柄 START 键一致）
+                btn.setContextMenuPolicy(Qt.CustomContextMenu)
+                btn.customContextMenuRequested.connect(
+                    lambda pos, idx=i: self.show_background_app_menu(idx)
+                )
             elif i == 4:
                 self.control_button_modes[i] = 'image'
                 btn.setText("🗺️")
@@ -12943,6 +13049,25 @@ class GameSelector(QWidget):
             win.setFocus()
         except Exception as e:
             print(f"显示全部游戏失败: {e}")
+
+    def show_game_context_menu(self, game_name, anchor):
+        """右键游戏封面：复用“查看全部游戏”面板三点按钮的简略菜单。"""
+        has_backup = False
+        try:
+            for g in mao_load_config().get("games", []):
+                if (str(g.get("path", "")).strip()
+                        and str(g.get("name", "")).strip() == game_name):
+                    has_backup = True
+                    break
+        except Exception:
+            pass
+
+        chosen = []
+        menu = build_game_actions_menu(self, game_name, has_backup, chosen.append, self.tr)
+        menu.exec_(anchor.mapToGlobal(QPoint(0, anchor.height())))
+        if chosen:
+            key = chosen[0]
+            QTimer.singleShot(0, lambda: self._run_game_action(game_name, key))
 
     def _run_game_action(self, game_name, action_key):
         """从“全部游戏”面板执行指定游戏详情页左侧按钮动作。
@@ -14803,6 +14928,12 @@ class GameSelector(QWidget):
                 self.launch_game(idx)
         button.clicked.connect(on_button_clicked)
 
+        # 右键封面：复用“查看全部游戏”三点按钮的简略菜单
+        button.setContextMenuPolicy(Qt.CustomContextMenu)
+        button.customContextMenuRequested.connect(
+            lambda pos, b=button, n=game["name"]: self.show_game_context_menu(n, b)
+        )
+
         # 创建星标（如果已收藏）
         if game["name"] in settings["favorites"]:
             star_label = QLabel("✰", button)  # 将星标作为按钮的子控件
@@ -16024,7 +16155,378 @@ class GameSelector(QWidget):
                     except Exception:
                         pass
             QTimer.singleShot(200, wake_window)
-    
+
+    def show_background_app_menu(self, idx):
+        """后台应用按钮的菜单（手柄 START 键 / 鼠标右键）：第一行为"添加为工具"，
+        第二行为"添加为游戏"（调用 qsaa 无界面接口）；每行右侧小方形按钮 📁
+        打开应用内文件选择器并定位到该应用 exe 所在目录。"""
+        # 关闭已存在的菜单，避免重复弹出
+        try:
+            old_menu = getattr(self, 'background_app_menu', None)
+            if old_menu is not None:
+                old_menu.close()
+        except Exception:
+            pass
+        self.background_app_menu = None
+
+        if not (0 <= idx < len(self.control_buttons)):
+            return
+        btn = self.control_buttons[idx]
+        window_info = getattr(btn, 'window_info', None)
+        if not window_info or getattr(btn, 'is_tool_placeholder', False):
+            return  # 空位或工具占位按钮没有对应的后台应用
+        exe_path = window_info.get('exe_path') or ''
+        if not exe_path:
+            return
+
+        # 同步焦点高亮到该按钮
+        self.current_section = 1
+        self.current_index = idx
+        try:
+            self.update_highlight()
+        except Exception:
+            pass
+
+        scale = self.scale_factor
+        dialog = QDialog(self)
+        # 使用 Qt.Popup：点击菜单外任意区域（或切换前台窗口）时自动关闭
+        dialog.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Popup)
+        dialog.setAttribute(Qt.WA_TranslucentBackground)
+        dialog.setAttribute(Qt.WA_DeleteOnClose)
+        dialog.setModal(False)
+        dialog.current_index = 0
+
+        container = QWidget(dialog)
+        container.setObjectName("bg_app_menu")
+        container.setStyleSheet(f"""
+            QWidget#bg_app_menu {{
+                background-color: rgba(30, 30, 30, 235);
+                border: {int(2 * scale)}px solid #444444;
+                border-radius: {int(10 * scale)}px;
+            }}
+            QLabel {{
+                color: rgba(255, 255, 255, 200);
+                font-size: {int(13 * scale)}px;
+                background: transparent;
+            }}
+        """)
+        layout = QVBoxLayout(container)
+        layout.setContentsMargins(int(12 * scale), int(8 * scale), int(12 * scale), int(8 * scale))
+        layout.setSpacing(int(6 * scale))
+
+        title = (window_info.get('title') or window_info.get('exe_name') or '')
+        if len(title) > 20:
+            title = title[:20] + '...'
+        layout.addWidget(QLabel(title))
+
+        row_layout = QHBoxLayout()
+        row_layout.setSpacing(int(8 * scale))
+
+        item_btn = QPushButton(self.tr("添加为工具"))
+        item_btn.setCursor(Qt.PointingHandCursor)
+        item_btn.setFixedHeight(int(38 * scale))
+
+        folder_btn = QPushButton("📁")
+        folder_btn.setCursor(Qt.PointingHandCursor)
+        folder_btn.setFixedSize(int(38 * scale), int(38 * scale))  # 小正方形按钮
+
+        row_layout.addWidget(item_btn, 1)
+        row_layout.addWidget(folder_btn)
+        layout.addLayout(row_layout)
+
+        # 第二行：「添加为游戏」+ 同款 📁 小按钮（调用 qsaa 的无界面接口 --add-exe）
+        game_row_layout = QHBoxLayout()
+        game_row_layout.setSpacing(int(8 * scale))
+
+        game_btn = QPushButton(self.tr("添加为游戏"))
+        game_btn.setCursor(Qt.PointingHandCursor)
+        game_btn.setFixedHeight(int(38 * scale))
+
+        game_folder_btn = QPushButton("📁")
+        game_folder_btn.setCursor(Qt.PointingHandCursor)
+        game_folder_btn.setFixedSize(int(38 * scale), int(38 * scale))
+
+        game_row_layout.addWidget(game_btn, 1)
+        game_row_layout.addWidget(game_folder_btn)
+        layout.addLayout(game_row_layout)
+
+        # 导航顺序按行优先：[0,1] 添加为工具行，[2,3] 添加为游戏行
+        menu_items = [item_btn, folder_btn, game_btn, game_folder_btn]
+        menu_cols = 2
+
+        hint_label = QLabel(self.tr("A 确认        B 关闭        ↑↓ 切换行"))
+        hint_label.setAlignment(Qt.AlignCenter)
+        layout.addWidget(hint_label)
+
+        def menu_button_qss(selected):
+            border = (f"{int(2 * scale)}px solid #25ade7" if selected
+                      else f"{int(1 * scale)}px solid #555555")
+            return f"""
+                QPushButton {{
+                    background-color: {'#2E7D9B' if selected else '#3a3a3a'};
+                    color: white;
+                    border: {border};
+                    border-radius: {int(6 * scale)}px;
+                    font-size: {int(15 * scale)}px;
+                }}
+                QPushButton:hover {{
+                    background-color: #444444;
+                }}
+            """
+
+        def update_menu_highlight():
+            for i, btn in enumerate(menu_items):
+                btn.setStyleSheet(menu_button_qss(dialog.current_index == i))
+
+        def close_menu():
+            self.background_app_menu = None
+            try:
+                dialog.close()
+            except Exception:
+                pass
+
+        def add_as_tool():
+            close_menu()
+            self._add_background_app_as_tool(exe_path)
+
+        def open_app_folder():
+            close_menu()
+            self._open_app_folder_picker(exe_path)
+
+        def add_as_game():
+            close_menu()
+            self._add_background_app_as_game(exe_path)
+
+        def open_game_folder():
+            close_menu()
+            self._open_app_folder_picker_for_game(exe_path)
+
+        item_btn.clicked.connect(add_as_tool)
+        folder_btn.clicked.connect(open_app_folder)
+        game_btn.clicked.connect(add_as_game)
+        game_folder_btn.clicked.connect(open_game_folder)
+        update_menu_highlight()
+
+        def handle_gamepad_input(action):
+            if action in ('LEFT', 'RIGHT'):
+                # 在同一行内切换（大按钮 <-> 📁）
+                row_start = (dialog.current_index // menu_cols) * menu_cols
+                dialog.current_index = row_start + (1 - dialog.current_index % menu_cols)
+                update_menu_highlight()
+            elif action in ('UP', 'DOWN'):
+                # 在两行之间切换（保持列位置）
+                dialog.current_index = (dialog.current_index + menu_cols) % len(menu_items)
+                update_menu_highlight()
+            elif action == 'A':
+                menu_items[dialog.current_index].click()
+            elif action in ('B', 'START'):
+                close_menu()
+        dialog.handle_gamepad_input = handle_gamepad_input
+        # 点击菜单外/失焦导致弹窗自动关闭时，清理引用
+        dialog.finished.connect(
+            lambda *_: setattr(self, 'background_app_menu', None)
+            if getattr(self, 'background_app_menu', None) is dialog else None
+        )
+
+        main_layout = QVBoxLayout(dialog)
+        main_layout.setContentsMargins(0, 0, 0, 0)
+        main_layout.addWidget(container)
+        dialog.adjustSize()
+        # 定位到按钮正上方
+        try:
+            btn_pos = btn.mapToGlobal(QPoint(0, 0))
+            screen_rect = QApplication.primaryScreen().geometry()
+            x = btn_pos.x() + (btn.width() - dialog.width()) // 2
+            y = btn_pos.y() - dialog.height() - int(10 * scale)
+            x = max(screen_rect.left(), min(x, screen_rect.right() - dialog.width()))
+            y = max(screen_rect.top(), y)
+            dialog.move(x, y)
+        except Exception:
+            pass
+
+        self.background_app_menu = dialog
+        dialog.show()
+        dialog.raise_()
+        self.ignore_input_until = _get_ticks() + 300
+
+    def _add_background_app_as_tool(self, exe_path):
+        """把指定 exe 添加为工具（在 ./morefloder 下创建快捷方式）"""
+        try:
+            exe_path = os.path.abspath(exe_path)
+            if not exe_path or not os.path.exists(exe_path):
+                return
+            tool_dir = './morefloder'
+            if not os.path.exists(tool_dir):
+                os.makedirs(tool_dir)
+            tool_name = os.path.splitext(os.path.basename(exe_path))[0]
+            shortcut_path = os.path.join(tool_dir, tool_name + ".lnk")
+            shell = win32com.client.Dispatch("WScript.Shell")
+            shortcut = shell.CreateShortCut(shortcut_path)
+            shortcut.TargetPath = exe_path
+            shortcut.WorkingDirectory = os.path.dirname(exe_path)
+            shortcut.save()
+            # 放到最近使用首位，保证工具列表中靠前显示
+            if "more_last_used" not in settings:
+                settings["more_last_used"] = []
+            if tool_name in settings["more_last_used"]:
+                settings["more_last_used"].remove(tool_name)
+            settings["more_last_used"].insert(0, tool_name)
+            with open(settings_path, "w", encoding="utf-8") as f:
+                json.dump(settings, f, indent=4)
+            load_morefloder_shortcuts()
+            try:
+                self.update_background_buttons()
+            except Exception:
+                pass
+            _ToastOverlay(self.tr("已添加为工具：%1").replace("%1", tool_name), self).show()
+        except Exception as e:
+            print(f"添加为工具失败: {e}")
+
+    def _open_app_folder_picker(self, exe_path):
+        """打开应用内文件选择器并定位到该 exe 所在目录"""
+        try:
+            folder = os.path.dirname(os.path.abspath(exe_path)) if exe_path else ""
+            if not folder or not os.path.isdir(folder):
+                folder = None
+            manager = FileDialogManager(self, scale_factor=self.scale_factor, start_path=folder)
+            manager.dialog.setWindowTitle(self.tr("浏览应用目录"))
+            manager.dialog.finished.connect(
+                lambda *_: setattr(self, 'file_dialog_manager', None)
+            )
+            self.file_dialog_manager = manager
+            manager.show_dialog()
+        except Exception as e:
+            print(f"打开应用目录失败: {e}")
+
+    def _find_qsaa_main_py(self):
+        """定位 qsaa 的 main.py：优先 e:\\qsaa，其次 e:\\QuickStreamAppAdd 等同级目录"""
+        env_path = (os.environ.get("QSAA_MAIN_PY") or "").strip()
+        if env_path and os.path.isfile(env_path):
+            return env_path
+        bases = []
+        for path in (globals().get('__file__'), sys.executable, os.getcwd()):
+            try:
+                if path:
+                    bases.append(os.path.dirname(os.path.abspath(path)))
+            except Exception:
+                continue
+        candidates = []
+        for base in bases:
+            for folder in ('qsaa', 'QuickStreamAppAdd'):
+                candidates.append(os.path.join(base, folder, 'main.py'))
+                candidates.append(os.path.join(os.path.dirname(base), folder, 'main.py'))
+        candidates.append(os.path.join('E:\\qsaa', 'main.py'))
+        candidates.append(os.path.join('E:\\QuickStreamAppAdd', 'main.py'))
+        for candidate in candidates:
+            if os.path.isfile(candidate):
+                return os.path.abspath(candidate)
+        return None
+
+    def _find_qsaa_python(self, qsaa_main_py):
+        """为 qsaa 的 main.py 选择一个可用的 Python 解释器"""
+        exe = sys.executable or ""
+        if exe and os.path.basename(exe).lower().startswith('python'):
+            return exe
+        qsaa_dir = os.path.dirname(qsaa_main_py)
+        for folder in (qsaa_dir, os.path.dirname(qsaa_dir)):
+            for name in ('python.exe', 'pythonw.exe'):
+                candidate = os.path.join(folder, name)
+                if os.path.isfile(candidate):
+                    return candidate
+        for name in ('python', 'python3'):
+            candidate = shutil.which(name)
+            if candidate:
+                return candidate
+        return None
+
+    def _add_background_app_as_game(self, exe_path):
+        """把指定 exe 添加为游戏：子进程调用 qsaa 的 --add-exe（无界面、封面用 exe 图标）"""
+        try:
+            if not exe_path:
+                return
+            exe_path = os.path.abspath(exe_path)
+            if not os.path.exists(exe_path):
+                return
+            running = getattr(self, '_qsaa_add_proc', None)
+            if running is not None and running.poll() is None:
+                _ToastOverlay(self.tr("正在添加为游戏，请稍候"), self).show()
+                return
+
+            qsaa_main = self._find_qsaa_main_py()
+            if qsaa_main:
+                python_exe = self._find_qsaa_python(qsaa_main)
+                if not python_exe:
+                    _ToastOverlay(self.tr("未找到可用的 Python 解释器"), self).show()
+                    print("添加为游戏失败: 未找到可用的 Python 解释器")
+                    return
+                cmd = [python_exe, qsaa_main, "--add-exe", exe_path]
+                work_dir = os.path.dirname(qsaa_main)
+            else:
+                manager_exe = os.path.join(os.getcwd(), "SunshineAppManager.exe")
+                if not os.path.exists(manager_exe):
+                    _ToastOverlay(self.tr("未找到 qsaa 程序，无法添加为游戏"), self).show()
+                    print("添加为游戏失败: 未找到 qsaa main.py 或 SunshineAppManager.exe")
+                    return
+                cmd = [manager_exe, "--add-exe", exe_path]
+                work_dir = os.getcwd()
+
+            proc = subprocess.Popen(
+                cmd,
+                cwd=work_dir,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+            self._qsaa_add_proc = proc
+            game_name = os.path.splitext(os.path.basename(exe_path))[0]
+            _ToastOverlay(self.tr("正在添加为游戏：%1").replace("%1", game_name), self).show()
+
+            def poll_result():
+                if proc.poll() is None:
+                    QTimer.singleShot(400, poll_result)
+                    return
+                output = ""
+                try:
+                    output = (proc.communicate(timeout=5) or ("", ""))[0] or ""
+                except Exception:
+                    pass
+                self._qsaa_add_proc = None
+                if output.strip():
+                    print(f"[qsaa --add-exe] {output.strip()}")
+                if proc.returncode == 0:
+                    _ToastOverlay(self.tr("已添加为游戏：%1").replace("%1", game_name), self).show()
+                    try:
+                        self.deep_reload_games()
+                    except Exception as e:
+                        print(f"刷新游戏库失败: {e}")
+                else:
+                    _ToastOverlay(
+                        self.tr("添加为游戏失败（退出码 %1）").replace("%1", str(proc.returncode)), self
+                    ).show()
+            QTimer.singleShot(400, poll_result)
+        except Exception as e:
+            print(f"添加为游戏失败: {e}")
+
+    def _open_app_folder_picker_for_game(self, exe_path):
+        """打开应用内文件选择器（起始目录与"添加为工具"一致），选中后添加为游戏"""
+        try:
+            folder = os.path.dirname(os.path.abspath(exe_path)) if exe_path else ""
+            if not folder or not os.path.isdir(folder):
+                folder = None
+            manager = FileDialogManager(self, scale_factor=self.scale_factor, start_path=folder)
+            manager.dialog.setWindowTitle(self.tr("选择要添加为游戏的应用"))
+            manager.file_selected.connect(self._add_background_app_as_game)
+            manager.dialog.finished.connect(
+                lambda *_: setattr(self, 'file_dialog_manager', None)
+            )
+            self.file_dialog_manager = manager
+            manager.show_dialog()
+        except Exception as e:
+            print(f"打开应用目录失败: {e}")
+
     def create_extra_background_buttons(self):
         """为超过3个的后台应用在 left_label 后面创建按钮"""
         # 确保texta_layout和left_label已经初始化
@@ -17153,6 +17655,17 @@ class GameSelector(QWidget):
         except RuntimeError:
             pass
 
+        # 后台应用菜单（START 键/鼠标右键弹出）是独立顶层窗口，必须在
+        # gsfocus() 的“非主界面即拦截”分支前转发，否则菜单内的方向键/A/B 无响应
+        try:
+            bg_menu = getattr(self, 'background_app_menu', None)
+            if bg_menu is not None and bg_menu.isVisible():
+                bg_menu.handle_gamepad_input(action)
+                self.ignore_input_until = _get_ticks() + 200
+                return
+        except RuntimeError:
+            self.background_app_menu = None
+
         # 如果在屏蔽输入的时间段内，则不处理（方向键除外）
         if current_time < self.ignore_input_until and not is_direction:
             return
@@ -17418,6 +17931,18 @@ class GameSelector(QWidget):
                     return
         except RuntimeError:
             self.active_dialog = None
+
+        # 手柄映射页/键位捕获弹窗是独立顶层模态窗口；打开后前台 HWND 不再是主窗口
+        # GSHWND。必须在 gsfocus() 的“非主界面即拦截”分支前转发，否则手柄事件会被
+        # 下面的 not gsfocus() 分支整段吞掉，弹窗内的方向键和 A/B/X 都无响应。
+        try:
+            modal_dialog = QApplication.activeModalWidget()
+            if isinstance(modal_dialog, (GamepadKeyboardMappingDialog, KeyboardKeyCaptureDialog)):
+                modal_dialog.handle_gamepad_input(action)
+                self.ignore_input_until = _get_ticks() + 200
+                return
+        except RuntimeError:
+            pass
 
         if not self.gsfocus():  # 检测当前窗口是否为游戏选择界面
             # 按键长按超过800ms时不触发，直到抬起才return
@@ -17725,6 +18250,8 @@ class GameSelector(QWidget):
                 elif action == 'X':  # X键开悬浮窗
                     self.control_buttons[self.current_index].click()
                     QTimer.singleShot(210, self.mouse_simulation)
+                elif action == 'START':  # START键打开后台应用菜单
+                    self.show_background_app_menu(self.current_index)
                 elif action == 'Y':
                     self.on_favorite_button_clicked()
                 elif action == 'B':
@@ -19331,11 +19858,12 @@ class CustomFilePickerDialog(QDialog):
     file_selected = pyqtSignal(str)
     dialog_closed = pyqtSignal()
     
-    def __init__(self, parent=None, scale_factor=1.0, file_types=None):
+    def __init__(self, parent=None, scale_factor=1.0, file_types=None, start_path=None):
         super().__init__(parent)
         self.setAttribute(Qt.WA_DeleteOnClose)
         self.scale_factor = scale_factor
         self.file_types = file_types or ['.exe', '.lnk']
+        self.start_path = start_path  # 指定初始定位目录，None 时使用默认路径
         
         self.setWindowTitle(self.tr("选择要启动的文件"))
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.Dialog | Qt.WindowStaysOnTopHint)
@@ -19357,7 +19885,7 @@ class CustomFilePickerDialog(QDialog):
         # 初始化UI
         self.init_ui()
         self.build_sidebar()
-        self.navigate_to(self.get_initial_path())
+        self.navigate_to(self.start_path if self.start_path else self.get_initial_path())
         
     def init_ui(self):
         """初始化UI"""
@@ -19825,10 +20353,11 @@ class FileDialogManager(QObject):
     file_selected = pyqtSignal(str)
     dialog_closed = pyqtSignal()
 
-    def __init__(self, parent=None, scale_factor=1.0):
+    def __init__(self, parent=None, scale_factor=1.0, start_path=None):
         super().__init__(parent)
         self.parent_widget = parent
         self.scale_factor = scale_factor
+        self.start_path = start_path
         self.dialog = None
         self._create_dialog()
 
@@ -19837,7 +20366,8 @@ class FileDialogManager(QObject):
         self.dialog = CustomFilePickerDialog(
             parent=self.parent_widget,
             scale_factor=self.scale_factor,
-            file_types=['.exe', '.lnk']
+            file_types=['.exe', '.lnk'],
+            start_path=self.start_path
         )
         self.dialog.setWindowModality(Qt.ApplicationModal)
         
@@ -22445,9 +22975,14 @@ class SettingsWindow(QWidget):
     def open_cloud_backup_manager(self):
         """打开云端存档主管理窗口"""
         try:
-            win = CloudBackupWindow(parent=self.parent_window, mode="manage", game_name=None)
+            selector = self.parent_window
+            win = CloudBackupWindow(parent=selector, mode="manage", game_name=None)
             win.setAttribute(Qt.WA_DeleteOnClose)
             self._cloud_backup_window = win  # 防止被GC
+            # GameSelector 的手柄路由只识别自身持有的云端窗口引用；从设置页打开时也要登记，
+            # 否则手柄事件会继续发给设置弹窗，云端窗口内的复选框无法用手柄操作。
+            if selector is not None:
+                selector._cloud_backup_window = win
             win.show()
         except Exception as e:
             QMessageBox.warning(self, self.tr("打开失败"), str(e))
@@ -24379,6 +24914,8 @@ class SettingsWindow(QWidget):
                     widget.setStyleSheet(style)
                 elif isinstance(widget, QSlider):
                     widget.setStyleSheet("")
+                elif isinstance(widget, QCheckBox):
+                    _restore_gamepad_checkbox_focus_style(widget)
             return
 
         # 移除所有控件的焦点样式
@@ -24392,7 +24929,9 @@ class SettingsWindow(QWidget):
             elif isinstance(widget, QSlider):
                 # 恢复滑块的默认样式
                 widget.setStyleSheet("")
-        
+            elif isinstance(widget, QCheckBox):
+                _restore_gamepad_checkbox_focus_style(widget)
+
         # 为当前聚焦的控件添加焦点样式
         if self.focusable_widgets and 0 <= self.focused_index < len(self.focusable_widgets):
             widget = self.focusable_widgets[self.focused_index]
@@ -24410,6 +24949,9 @@ class SettingsWindow(QWidget):
                     if 'border: 2px solid #25ade7;' not in original_style:
                         original_style = original_style.replace('border: none;', 'border: 2px solid #25ade7;')
                         widget.setStyleSheet(original_style)
+            elif isinstance(widget, QCheckBox):
+                checkbox_scale = getattr(self.parent_window, "scale_factor", 1.0)
+                widget.setStyleSheet(_gamepad_checkbox_focus_qss(widget, checkbox_scale))
             elif isinstance(widget, QSlider):
                 # 为滑块添加焦点样式
                 if self.is_control_selected:
