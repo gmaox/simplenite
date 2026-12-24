@@ -152,7 +152,7 @@ steam相关设置：进入steam ‌“设置” → “控制器” → “高�
 
 2.在终端输入如下指令安装依赖：
 
- ` pip install PyQt5 pygame Pillow pywin32 psutil pyautogui icoextract requests-i https://pypi.tuna.tsinghua.edu.cn/simple ` 
+ ` pip install PyQt5 Pillow pywin32 psutil icoextract colorthief requests-i https://pypi.tuna.tsinghua.edu.cn/simple ` 
 
 3.下载dev分支中的.py文件运行即可
 
