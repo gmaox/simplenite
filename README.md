@@ -137,6 +137,15 @@ Xbox全屏体验指南
 
 <hr>
 
+# 常见按键冲突
+推荐在使用simplenite时关闭以下功能：
+
+Xboxgamebar相关设置：按 ‌Win + I‌ 打开设置，点左侧 ‌“游戏”‌，再点 ‌“Xbox Game Bar”‌，将 ‌“使用控制器按钮打开 Xbox Game Bar”‌ 设为关闭。
+
+steam相关设置：进入steam ‌“设置” → “控制器” → “高级设置”‌。把 ‌“启用控制器的导航键组合键”‌ 和 ‌“导航键组合键布局”‌ 都关掉（后者需要点右侧编辑按钮进去手动关闭）。‌‌
+
+<hr>
+
 # 开发环境构建
 
 1.[下载python3.8.5-64bit](https://www.python.org/ftp/python/3.8.5/python-3.8.5-amd64.exe) 并安装（勾选PATH）
